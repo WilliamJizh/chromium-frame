@@ -1,0 +1,3 @@
+#!/bin/sh
+printf '%s\n' "$@" > "$STUB_DIR/chrome-args"
+printf '%s\n' "${TU_AUTOTUNE_FLAGS-<unset>}" > "$STUB_DIR/chrome-tu"

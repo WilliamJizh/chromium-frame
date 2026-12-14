@@ -1,0 +1,800 @@
+chromium-frame 0034: XR sandbox (Linux): allow a Vulkan driver named through the loader's environment
+
+What: the XR Device Service's pre-sandbox hook (xr_sandbox_hook_linux.cc)
+now also handles a Vulkan driver chosen with the Vulkan loader's own
+environment variables. Read as the loader reads them (secure lookup, as
+loader_secure_getenv()): VK_DRIVER_FILES, else the older VK_ICD_FILENAMES
+(either, when set, even to "", replaces the loader's search), else
+VK_ADD_DRIVER_FILES (adds to it); colon-separated, entries kept as
+written; an entry ending in ".json" is a manifest file, anything else a
+directory of them (the loader's own rule). Entries not spelt as the broker
+matches paths (relative, ".", "..", repeated or trailing '/') are ignored.
+VK_LOADER_DRIVERS_SELECT/DISABLE filter manifests by file name as the
+loader parses them (first 16 non-empty tokens, 255 bytes each, "~all~",
+"*" and "**" match all; a SELECT without tokens selects nothing special).
+Before the broker forks, the hook reads each manifest (a regular file of
+at most 64 KiB, opened non-blocking; at most 32 entries, 64 manifests per
+directory, 128 read attempts and 1 MiB actually read in all, checked
+before each read) and takes the "ICD"."library_path" of the manifests the
+loader would accept (file_format_version and ICD.api_version present,
+ICD.library_arch, if given, this process's; no embedded NUL): absolute,
+relative to the manifest's directory when it has a '/', or a bare name. A
+library named by a path is kept only if it stat()s as a regular file and
+every lexical ancestor as a directory. In that order: validate, grant,
+fork, load:
+1. Broker grants (given to the broker when it forks), all non-recursive
+   (BrokerFilePermission::ReadOnly of one path), each path once,
+   ancestors included: each listed directory, each manifest and each
+   validated driver library named by a path, by its spelling and by the
+   realpath() of that spelling, with the ancestor directories of each
+   (realpath() readlink()s every component; the same ancestor grants the
+   file already makes for the OpenXR manifest).
+2. Pre-warm, after the broker has forked (as every dlopen() of the hook:
+   the fork needs a single-threaded process): each driver library is
+   dlopen()ed RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE (local, as the loader
+   loads drivers), by the exact name the loader will dlopen() it by, so
+   after the seal the loader finds it resident by name; a failure is
+   logged with dlerror(). Then the soname list is pre-warmed as before
+   (NOW | GLOBAL | NODELETE), except that the system drivers (libvulkan_*)
+   are skipped when the search is replaced, and a soname that resolves to
+   an object loaded in step 2 is skipped, so that driver stays local.
+New, exposed for tests: GetVulkanDriverManifestEntries() (the variables'
+precedence), ParseVulkanDriverManifest() and
+IsVulkanDriverManifestSelected(); unit tests for all three.
+Nothing changes when none of the three variables is set: no environment
+grant, no early load, the stock soname loop.
+Why: the chromium-frame Flatpak runs SteamOS's own Turnip (the host
+driver, /run/host/usr/lib/libvulkan_freedreno.so) by setting
+VK_DRIVER_FILES to its own manifest under /app or the app's cache. The
+hook granted only /usr/share/vulkan, /etc/vulkan and the Flatpak GL
+extension directory and pre-warmed drivers by soname (which inside the
+Flatpak maps the runtime's Mesa), so after the seal the Vulkan loader in
+the XR process could not read the named manifest, found no driver, and
+SteamVR's compositor client failed to create its VkInstance
+(vrclient_.txt on the Frame, vrclient 2.19.5: "Required vulkan instance
+extension is unavailable: VK_KHR_external_memory_capabilities", then
+"CSxrCompositorOpenVR::CreateVulkanInstance: failed to query the vulkan
+extensions"); every WebXR session failed with the sandbox on. With
+--no-sandbox the hook does not run, which is why the uninstalled package
+tests passed.
+Residual: a bare library name relies on the dynamic loader's search
+inside the pre-warm, as the soname list does. With VK_ADD_DRIVER_FILES
+naming a driver whose soname matches a system driver's bare-named
+manifest, the system one resolves to the pre-warmed one. Grants follow
+paths and are not bound to file identities: the environment and the files
+it names belong to the browser's own user (see Hardening below). The
+hook may accept a manifest the loader later skips: an api_version with a
+non-zero variant, a portability driver (is_portability_driver) for an
+instance without portability enumeration, and library_arch is compared as
+a whole string. It does not read the loader settings file
+(vk_loader_settings.json): with active loader settings that suppress
+environment discovery, it still grants and pre-warms the named driver and
+skips the fixed system-driver list. The consequence in both cases is an
+extra read-only grant and a pre-loaded library, chosen by the same user's
+environment; with such loader settings active, XR on a system driver
+needs the variables unset. SplitString() tokenizes a whole variable and
+base::FileEnumerator lists a whole directory before the caps stop using
+their results. For a chain of symlinks only the spelled path and the final
+target are granted, not the intermediate links. A library that passes
+validation but then fails to dlopen() keeps its read-only grants (one
+more grant on a validated regular file named by the same user's
+environment); the failure is logged.
+Hardening, in detail:
+- Manifests are read through ReadSmallRegularFile(): stat() must show a
+  regular file, open(O_NONBLOCK|O_CLOEXEC|O_NOCTTY), fstat() again, at most
+  64 KiB; caps on entries, manifests per directory and in all, total bytes
+  and path length; manifests, directories, libraries and env grants
+  deduplicated (env grants including ancestors). Read attempts and bytes
+  actually read (rejected input included) are checked before each read and
+  charged; reading stops at exhaustion.
+- A manifest yields a library only if the loader would load it
+  (file_format_version, ICD.api_version, matching ICD.library_arch, no
+  embedded NUL); the select/disable filters are applied ("~all~" in SELECT
+  and DISABLE; "a SELECT is active" follows the parsed token count; the
+  16-token and 255-byte limits; unit tests for these cases); the variables
+  are read with the loader's secure lookup (nothing under AT_SECURE).
+- Entries and paths are used only in the broker's spelling, so no ".." is
+  collapsed before realpath(); the canonical path is the realpath() of the
+  original spelling, for manifests as well as libraries, and its ancestors
+  are granted too. A library path needs a regular-file endpoint and
+  directory ancestors before it is granted or pre-warmed.
+- No identity binding: a same-user writer is outside the threat model (as
+  documented in the code); the reads above are bounded and regular-file
+  only, grants stay read-only.
+- Environment drivers are pre-warmed RTLD_LOCAL instead of RTLD_GLOBAL;
+  failures logged; the soname loop no longer re-opens them globally
+  (resident sonames skipped, system drivers skipped when the search is
+  replaced). With none of the variables set the soname loop is the stock
+  one (no NOLOAD probe); a soname is skipped only if it resolves to an
+  object the hook loaded from the environment in the same run. The load
+  stays behind the broker fork, so a library that fails to load keeps its
+  grants (residual above).
+- No whitespace trimming; set-but-empty replaces the search as in the
+  loader; the ".json" suffix rule is kept because the loader
+  (add_data_files(), is_json()) classifies entries the same way.
+Origin: new for chromium-frame.
+
+diff --git a/content/services/isolated_xr_device/xr_sandbox_hook_linux.cc b/content/services/isolated_xr_device/xr_sandbox_hook_linux.cc
+index 003d6ac..fae2cef 100644
+--- a/content/services/isolated_xr_device/xr_sandbox_hook_linux.cc
++++ b/content/services/isolated_xr_device/xr_sandbox_hook_linux.cc
+@@ -5,18 +5,28 @@
+ #include "content/services/isolated_xr_device/xr_sandbox_hook_linux.h"
+ 
+ #include <dlfcn.h>
++#include <fcntl.h>
+ #include <stdlib.h>
++#include <sys/auxv.h>
++#include <sys/stat.h>
+ #include <unistd.h>
+ 
++#include <algorithm>
+ #include <optional>
++#include <set>
+ #include <string>
+ #include <string_view>
+ #include <vector>
+ 
++#include "base/files/file_enumerator.h"
+ #include "base/files/file_path.h"
+ #include "base/files/file_util.h"
++#include "base/files/scoped_file.h"
+ #include "base/json/json_reader.h"
++#include "base/logging.h"
++#include "base/posix/eintr_wrapper.h"
+ #include "base/strings/string_split.h"
++#include "base/strings/string_util.h"
+ #include "base/strings/stringprintf.h"
+ #include "base/values.h"
+ #include "build/build_config.h"
+@@ -168,6 +178,218 @@ std::string GetRuntimeLibraryPath(const std::string& manifest_path,
+   return absolute.empty() ? std::string() : absolute.value();
+ }
+ 
++// A Vulkan driver named through the loader's environment (a Flatpak app, for
++// one, names its own driver manifest in VK_DRIVER_FILES): what the loader will
++// read for it, found before the broker forks. Bounded: the hook runs before
++// the sandbox with the environment as input. The environment and the files it
++// names belong to the browser's own user, who can as well replace the browser:
++// a same-user writer swapping a file between this read and the loader's is
++// outside the sandbox's threat model, so grants follow paths, read-only, and
++// are not bound to file identities.
++constexpr size_t kMaxVulkanEnvEntries = 32;
++constexpr size_t kMaxVulkanManifests = 128;
++constexpr size_t kMaxVulkanManifestsPerDir = 64;
++constexpr size_t kMaxVulkanManifestBytes = 64 * 1024;
++constexpr size_t kMaxVulkanTotalManifestBytes = 1024 * 1024;
++constexpr size_t kMaxVulkanPathBytes = 4095;
++
++struct VulkanEnvDrivers {
++  // VK_DRIVER_FILES or VK_ICD_FILENAMES is set: the loader searches nowhere
++  // else, so no system driver competes with these.
++  bool replaces_search = false;
++  // Directory entries, which the loader opendir()s and lists.
++  std::vector<std::string> manifest_dirs;
++  // Manifest files as the loader spells them, which it stat()s and reads.
++  std::vector<std::string> manifests;
++  // Driver libraries, by the names the loader will dlopen() them by.
++  std::vector<std::string> libraries;
++  // What PrewarmVulkanEnvDrivers() loaded, as dlopen() handles.
++  std::vector<void*> handles;
++};
++
++// The loader's lookup of its driver variables (loader_secure_getenv():
++// secure_getenv()): nothing in a secure-execution process, and a variable set
++// to the empty string is set.
++std::optional<std::string> GetLoaderSecureEnv(const char* name) {
++  if (getauxval(AT_SECURE)) {
++    return std::nullopt;
++  }
++  const char* value = getenv(name);
++  return value ? std::optional<std::string>(value) : std::nullopt;
++}
++
++// The loader's filter variables are read with plain getenv(), and an empty
++// value is no filter.
++std::optional<std::string> GetLoaderFilterEnv(const char* name) {
++  const char* value = getenv(name);
++  return (value && value[0]) ? std::optional<std::string>(value)
++                             : std::nullopt;
++}
++
++base::FilePath NormalizePath(const std::string& path);
++
++// True if |path| is spelt as the broker matches it: absolute, without ".",
++// ".." or empty components and without a trailing separator. A path spelt
++// otherwise would be refused by the broker after the seal however it is
++// granted, so it is not granted, read or pre-warmed.
++bool IsBrokerSpelling(const std::string& path) {
++  if (path.empty() || path.size() > kMaxVulkanPathBytes) {
++    return false;
++  }
++  const base::FilePath normalized = NormalizePath(path);
++  return !normalized.empty() && normalized.value() == path;
++}
++
++// Reads |path| if it is a regular file of at most |max_bytes|, adding the
++// bytes read (rejected input included) to |*bytes_read|. A FIFO or device
++// never blocks the hook: the type is checked before the open, the open does
++// not block, and the opened file is checked again.
++std::optional<std::string> ReadSmallRegularFile(const std::string& path,
++                                                size_t max_bytes,
++                                                size_t* bytes_read) {
++  struct stat st;
++  if (stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode) ||
++      st.st_size > static_cast<off_t>(max_bytes)) {
++    return std::nullopt;
++  }
++  base::ScopedFD fd(HANDLE_EINTR(
++      open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOCTTY)));
++  if (!fd.is_valid() || fstat(fd.get(), &st) != 0 || !S_ISREG(st.st_mode)) {
++    return std::nullopt;
++  }
++  std::string contents(max_bytes + 1, '\0');
++  size_t total = 0;
++  while (total < contents.size()) {
++    const ssize_t n = HANDLE_EINTR(
++        read(fd.get(), &contents[total], contents.size() - total));
++    if (n < 0) {
++      *bytes_read += total;
++      return std::nullopt;
++    }
++    if (n == 0) {
++      break;
++    }
++    total += static_cast<size_t>(n);
++  }
++  *bytes_read += total;
++  if (total > max_bytes) {
++    return std::nullopt;
++  }
++  contents.resize(total);
++  return contents;
++}
++
++// A library named by a path is granted and pre-warmed only if it is a regular
++// file below directories: each lexical ancestor of the spelling stat()s as a
++// directory.
++bool IsRegularFileBelowDirectories(const std::string& path) {
++  struct stat st;
++  if (stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) {
++    return false;
++  }
++  for (base::FilePath dir = base::FilePath(path).DirName();
++       dir.value() != "/" && dir.value() != "."; dir = dir.DirName()) {
++    if (stat(dir.value().c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) {
++      return false;
++    }
++  }
++  return true;
++}
++
++VulkanEnvDrivers FindVulkanEnvDrivers() {
++  VulkanEnvDrivers drivers;
++  const std::optional<std::string> driver_files =
++      GetLoaderSecureEnv("VK_DRIVER_FILES");
++  const std::optional<std::string> icd_filenames =
++      GetLoaderSecureEnv("VK_ICD_FILENAMES");
++  drivers.replaces_search = driver_files || icd_filenames;
++  const std::optional<std::string> select =
++      GetLoaderFilterEnv("VK_LOADER_DRIVERS_SELECT");
++  const std::optional<std::string> disable =
++      GetLoaderFilterEnv("VK_LOADER_DRIVERS_DISABLE");
++  std::set<std::string> seen;
++  // Budgets, checked before each read: read attempts and bytes actually read
++  // (rejected input included). Bounds of the helpers: SplitString() tokenizes
++  // the whole variable and FileEnumerator lists a whole directory before the
++  // caps below stop using their results.
++  size_t attempts = 0;
++  size_t total_bytes = 0;
++  auto add_manifest = [&](const std::string& manifest) {
++    if (attempts >= kMaxVulkanManifests ||
++        total_bytes >= kMaxVulkanTotalManifestBytes ||
++        !seen.insert(manifest).second ||
++        !IsVulkanDriverManifestSelected(
++            base::FilePath(manifest).BaseName().value(), select, disable)) {
++      return;
++    }
++    ++attempts;
++    std::optional<std::string> contents = ReadSmallRegularFile(
++        manifest,
++        std::min(kMaxVulkanManifestBytes,
++                 kMaxVulkanTotalManifestBytes - total_bytes),
++        &total_bytes);
++    if (!contents) {
++      return;
++    }
++    drivers.manifests.push_back(manifest);
++    std::optional<std::string> library = ParseVulkanDriverManifest(*contents);
++    if (!library) {
++      return;
++    }
++    // As the loader: a name with a '/' is a path, relative to the manifest's
++    // directory unless absolute; a bare name is left to the dynamic loader's
++    // search, like kRuntimeLoadedSonames.
++    std::string path = *library;
++    if (path.find('/') != std::string::npos &&
++        !base::FilePath(path).IsAbsolute()) {
++      path = base::FilePath(manifest).DirName().Append(path).value();
++    }
++    if (path.size() <= kMaxVulkanPathBytes &&
++        (path.find('/') == std::string::npos ||
++         IsRegularFileBelowDirectories(path)) &&
++        std::find(drivers.libraries.begin(), drivers.libraries.end(), path) ==
++            drivers.libraries.end()) {
++      drivers.libraries.push_back(path);
++    }
++  };
++  std::vector<std::string> entries = GetVulkanDriverManifestEntries(
++      driver_files, icd_filenames, GetLoaderSecureEnv("VK_ADD_DRIVER_FILES"));
++  if (entries.size() > kMaxVulkanEnvEntries) {
++    entries.resize(kMaxVulkanEnvEntries);
++  }
++  for (const std::string& entry : entries) {
++    // Relative entries resolve against the working directory, and entries
++    // spelt with "." or "..", repeated or trailing separators are refused by
++    // the broker: neither is granted.
++    if (!IsBrokerSpelling(entry)) {
++      continue;
++    }
++    // As the loader (add_data_files()): an entry ending in ".json" is a
++    // manifest file, anything else a directory of them.
++    if (base::EndsWith(entry, ".json")) {
++      add_manifest(entry);
++      continue;
++    }
++    struct stat st;
++    if (stat(entry.c_str(), &st) != 0 || !S_ISDIR(st.st_mode) ||
++        std::find(drivers.manifest_dirs.begin(), drivers.manifest_dirs.end(),
++                  entry) != drivers.manifest_dirs.end()) {
++      continue;
++    }
++    drivers.manifest_dirs.push_back(entry);
++    base::FileEnumerator files(base::FilePath(entry), /*recursive=*/false,
++                               base::FileEnumerator::FILES,
++                               FILE_PATH_LITERAL("*.json"));
++    size_t listed = 0;
++    for (base::FilePath file = files.Next();
++         !file.empty() && listed < kMaxVulkanManifestsPerDir;
++         file = files.Next(), ++listed) {
++      add_manifest(file.value());
++    }
++  }
++  return drivers;
++}
++
+ // Files and directories the OpenXR/Vulkan loaders and the runtime open()/stat()
+ // from this process; read-only except runtime log and shader-cache dirs.
+ // Frames travel over the IPC socket and DMA-BUF fds, not brokered files.
+@@ -243,7 +465,8 @@ void AddRuntimeSocketPermissions(
+ std::vector<BrokerFilePermission> GetOpenXrFilePermissions(
+     const std::string& manifest_path,
+     const std::string& runtime_library_path,
+-    XrRuntimeId runtime_id) {
++    XrRuntimeId runtime_id,
++    const VulkanEnvDrivers& vulkan_env_drivers) {
+   std::vector<BrokerFilePermission> permissions{
+       BrokerFilePermission::ReadOnly("/dev/urandom"),
+       BrokerFilePermission::ReadOnly("/etc/ld.so.cache"),
+@@ -380,6 +603,44 @@ std::vector<BrokerFilePermission> GetOpenXrFilePermissions(
+     add_ancestor_dirs(std::string(kFlatpakGlExtensionDir) + "/vulkan");
+   }
+ #endif
++  // A driver named through the loader's environment: each listed directory
++  // (for its listing), each manifest and each driver library by its spelling,
++  // with the ancestors realpath() walks, and the canonical path of each
++  // (a symlink's final target and its ancestors; the intermediate links of a
++  // chain of symlinks are not granted). Nothing recursive, each path once.
++  std::set<std::string> env_granted;
++  auto add_env_path = [&](const std::string& path) {
++    if (!IsBrokerSpelling(path)) {
++      return;
++    }
++    for (base::FilePath p(path); p.value() != "/"; p = p.DirName()) {
++      if (env_granted.insert(p.value()).second) {
++        permissions.push_back(BrokerFilePermission::ReadOnly(p.value()));
++      }
++    }
++  };
++  auto add_env_path_and_target = [&](const std::string& path) {
++    add_env_path(path);
++    // realpath() of the spelling itself, so a symlink is followed before any
++    // ".." is applied, as the kernel and the loader do.
++    const base::FilePath canonical =
++        base::MakeAbsoluteFilePath(base::FilePath(path));
++    if (!canonical.empty()) {
++      add_env_path(canonical.value());
++    }
++  };
++  for (const std::string& dir : vulkan_env_drivers.manifest_dirs) {
++    add_env_path(dir);
++  }
++  for (const std::string& manifest : vulkan_env_drivers.manifests) {
++    add_env_path_and_target(manifest);
++  }
++  for (const std::string& library : vulkan_env_drivers.libraries) {
++    if (library.find('/') == std::string::npos) {
++      continue;  // Found by the dynamic loader's search; pre-warmed by name.
++    }
++    add_env_path_and_target(library);
++  }
+ 
+   // The runtime creates its own Vulkan instance here, so it needs the same GPU
+   // access the GPU process has: the DRM nodes (read-write) plus the sysfs
+@@ -401,12 +662,56 @@ std::vector<BrokerFilePermission> GetOpenXrFilePermissions(
+   return permissions;
+ }
+ 
++// Drivers named through the Vulkan loader's environment, by the names the
++// loader will dlopen() them by, so it finds them resident. Local, as the
++// loader loads drivers: their symbols interpose on nothing. MUST run AFTER
++// StartBrokerProcess(), which forks and needs a single-threaded process. The
++// grants were built before the fork, so a library that fails to load here
++// keeps its read-only grants (a validated regular file named by the same
++// user's environment); the failure is logged.
++void PrewarmVulkanEnvDrivers(VulkanEnvDrivers& drivers) {
++  for (const std::string& library : drivers.libraries) {
++    void* handle =
++        dlopen(library.c_str(), RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE);
++    if (!handle) {
++      const char* error = dlerror();
++      LOG(ERROR) << "XR sandbox: Vulkan driver " << library
++                 << " from the loader's environment did not load: "
++                 << (error ? error : "unknown error");
++      continue;
++    }
++    drivers.handles.push_back(handle);
++  }
++}
++
+ // dlopen()s the runtime and driver libraries with RTLD_NOW so their DT_NEEDED
+ // closure maps in while the filesystem is reachable. MUST run AFTER
+ // StartBrokerProcess(), which forks and needs a single-threaded process.
+-void PrewarmGraphicsLibraries(const std::string& runtime_library_path) {
++void PrewarmGraphicsLibraries(const std::string& runtime_library_path,
++                              const VulkanEnvDrivers& vulkan_env_drivers) {
+   constexpr int kFlags = RTLD_NOW | RTLD_GLOBAL | RTLD_NODELETE;
+   for (const char* soname : kRuntimeLoadedSonames) {
++    if (vulkan_env_drivers.replaces_search &&
++        base::StartsWith(soname, "libvulkan_")) {
++      // The loader will not look for system drivers.
++      continue;
++    }
++    if (!vulkan_env_drivers.handles.empty() &&
++        std::string_view(soname) != "libvulkan.so.1") {
++      // A driver PrewarmVulkanEnvDrivers() loaded under this soname keeps its
++      // local scope. With VK_ADD_DRIVER_FILES, a system driver of that same
++      // soname then resolves to it when the loader asks for it by name.
++      if (void* resident = dlopen(soname, RTLD_NOW | RTLD_NOLOAD)) {
++        const bool ours =
++            std::find(vulkan_env_drivers.handles.begin(),
++                      vulkan_env_drivers.handles.end(),
++                      resident) != vulkan_env_drivers.handles.end();
++        dlclose(resident);
++        if (ours) {
++          continue;
++        }
++      }
++    }
+     // Best-effort: a driver for another vendor simply isn't present.
+     dlopen(soname, kFlags);
+   }
+@@ -442,6 +747,101 @@ std::optional<XrRuntimeManifest> ParseXrRuntimeManifest(std::string_view json) {
+   return manifest;
+ }
+ 
++std::vector<std::string> GetVulkanDriverManifestEntries(
++    const std::optional<std::string>& driver_files,
++    const std::optional<std::string>& icd_filenames,
++    const std::optional<std::string>& add_driver_files) {
++  const std::optional<std::string>& entries = driver_files    ? driver_files
++                                              : icd_filenames ? icd_filenames
++                                                              : add_driver_files;
++  if (!entries) {
++    return {};
++  }
++  // No trimming: spaces are legal in file names and the loader keeps them.
++  return base::SplitString(*entries, ":", base::KEEP_WHITESPACE,
++                           base::SPLIT_WANT_NONEMPTY);
++}
++
++std::optional<std::string> ParseVulkanDriverManifest(std::string_view json) {
++  std::optional<base::DictValue> root =
++      base::JSONReader::ReadDict(json, base::JSON_PARSE_RFC);
++  if (!root || !root->FindString("file_format_version")) {
++    return std::nullopt;
++  }
++  const base::DictValue* icd = root->FindDict("ICD");
++  if (!icd || !icd->FindString("api_version")) {
++    return std::nullopt;
++  }
++  const std::string* library_path = icd->FindString("library_path");
++  // An escaped NUL survives JSON parsing; dlopen() and the broker would see a
++  // shorter name than the one checked here.
++  if (!library_path || library_path->empty() ||
++      library_path->find('\0') != std::string::npos) {
++    return std::nullopt;
++  }
++  const std::string* library_arch = icd->FindString("library_arch");
++  if (library_arch && *library_arch != (sizeof(void*) == 8 ? "64" : "32")) {
++    return std::nullopt;
++  }
++  return *library_path;
++}
++
++bool IsVulkanDriverManifestSelected(
++    std::string_view file_name,
++    const std::optional<std::string>& select,
++    const std::optional<std::string>& disable) {
++  // As the loader's parse_generic_filter_environment_var() and
++  // check_name_matches_filter_environment_var(): lowercased, at most 16
++  // non-empty tokens (MAX_ADDITIONAL_FILTERS) of at most 255 bytes after the
++  // '*'s are stripped; "~all~", "*" and "**" match everything, another "~"
++  // token nothing; a filter longer than the name matches nothing.
++  constexpr size_t kMaxFilters = 16;
++  constexpr size_t kMaxFilterBytes = 255;
++  const std::string name = base::ToLowerASCII(file_name);
++  // Returns how many filters |var| holds; |*matched| if one matches |name|.
++  auto parse_and_match = [&name](const std::optional<std::string>& var,
++                                 bool* matched) {
++    *matched = false;
++    size_t count = 0;
++    if (!var) {
++      return count;
++    }
++    for (const std::string& token :
++         base::SplitString(base::ToLowerASCII(*var), ",",
++                           base::KEEP_WHITESPACE, base::SPLIT_WANT_NONEMPTY)) {
++      if (count == kMaxFilters) {
++        break;
++      }
++      ++count;
++      const bool special = token.front() == '~' || token == "*" || token == "**";
++      const bool leading = !special && token.front() == '*';
++      const bool trailing = !special && token.size() > 1 && token.back() == '*';
++      const std::string_view value =
++          std::string_view(token)
++              .substr(leading ? 1 : 0, token.size() - (leading ? 1 : 0) -
++                                           (trailing ? 1 : 0))
++              .substr(0, kMaxFilterBytes);
++      if (*matched || value.size() > name.size()) {
++        continue;
++      }
++      *matched = special    ? value == "~all~" || value == "*" || value == "**"
++                 : leading && trailing ? name.find(value) != std::string::npos
++                 : leading             ? base::EndsWith(name, value)
++                 : trailing            ? base::StartsWith(name, value)
++                                       : name == value;
++    }
++    return count;
++  };
++  bool selected = false;
++  bool disabled = false;
++  const size_t select_filters = parse_and_match(select, &selected);
++  parse_and_match(disable, &disabled);
++  if (disabled && !selected) {
++    return false;
++  }
++  return select_filters == 0 || selected;
++}
++
+ bool AliasRuntimeLibraryForLoader(const std::string& manifest_path,
+                                   const std::string& library_path) {
+   if (library_path.find('/') == std::string::npos ||
+@@ -470,6 +870,7 @@ bool XrPreSandboxHook(sandbox::policy::SandboxLinux::Options options) {
+   const std::string runtime_library_path =
+       manifest ? GetRuntimeLibraryPath(manifest_path, manifest->library_path)
+                : std::string();
++  VulkanEnvDrivers vulkan_env_drivers = FindVulkanEnvDrivers();
+ 
+   auto* instance = sandbox::policy::SandboxLinux::GetInstance();
+   instance->StartBrokerProcess(
+@@ -483,12 +884,14 @@ bool XrPreSandboxHook(sandbox::policy::SandboxLinux::Options options) {
+       }),
+       GetOpenXrFilePermissions(
+           manifest_path, runtime_library_path,
+-          manifest ? manifest->runtime_id : XrRuntimeId::kOther),
++          manifest ? manifest->runtime_id : XrRuntimeId::kOther,
++          vulkan_env_drivers),
+       options);
+ 
+   // Pre-warm the runtime + graphics driver closure now that the broker has
+   // forked, so the recursive system-library grants are unnecessary.
+-  PrewarmGraphicsLibraries(runtime_library_path);
++  PrewarmVulkanEnvDrivers(vulkan_env_drivers);
++  PrewarmGraphicsLibraries(runtime_library_path, vulkan_env_drivers);
+   if (manifest) {
+     AliasRuntimeLibraryForLoader(manifest_path, manifest->library_path);
+   }
+diff --git a/content/services/isolated_xr_device/xr_sandbox_hook_linux.h b/content/services/isolated_xr_device/xr_sandbox_hook_linux.h
+index d482d32..adf67d6 100644
+--- a/content/services/isolated_xr_device/xr_sandbox_hook_linux.h
++++ b/content/services/isolated_xr_device/xr_sandbox_hook_linux.h
+@@ -8,6 +8,7 @@
+ #include <optional>
+ #include <string>
+ #include <string_view>
++#include <vector>
+ 
+ #include "sandbox/policy/linux/sandbox_linux.h"
+ 
+@@ -39,6 +40,37 @@ struct XrRuntimeManifest {
+ // if it is not a manifest naming a runtime library. Exposed for testing.
+ std::optional<XrRuntimeManifest> ParseXrRuntimeManifest(std::string_view json);
+ 
++// The Vulkan driver manifest entries the Vulkan loader takes from its
++// environment, given VK_DRIVER_FILES, VK_ICD_FILENAMES and VK_ADD_DRIVER_FILES
++// (nullopt if unset), as the loader reads them: the first of VK_DRIVER_FILES
++// and VK_ICD_FILENAMES that is set, even to the empty string, replaces the
++// loader's own search; otherwise VK_ADD_DRIVER_FILES adds to it. Entries are
++// kept as written, spaces included. Each is a manifest file (ending in
++// ".json") or a directory of them. Exposed for testing.
++std::vector<std::string> GetVulkanDriverManifestEntries(
++    const std::optional<std::string>& driver_files,
++    const std::optional<std::string>& icd_filenames,
++    const std::optional<std::string>& add_driver_files);
++
++// Parses |json|, the contents of a Vulkan driver (ICD) manifest. Returns the
++// "ICD" object's "library_path" as written (absolute, relative to the
++// manifest's directory, or a bare library name) if the loader would load the
++// driver: "file_format_version" and "ICD.api_version" present, and
++// "ICD.library_arch", if present, this process's. Otherwise nullopt. Exposed
++// for testing.
++std::optional<std::string> ParseVulkanDriverManifest(std::string_view json);
++
++// Whether the Vulkan loader keeps the driver manifest |file_name| (its base
++// name) given VK_LOADER_DRIVERS_SELECT and VK_LOADER_DRIVERS_DISABLE (nullopt
++// if unset or empty), parsed as the loader parses them: comma-separated,
++// case-insensitive, the first 16 non-empty tokens, each exact or with a
++// leading and/or trailing '*' and at most 255 bytes without them; "~all~",
++// "*" and "**" match every driver. A SELECT with no tokens selects nothing
++// special. Exposed for testing.
++bool IsVulkanDriverManifestSelected(std::string_view file_name,
++                                    const std::optional<std::string>& select,
++                                    const std::optional<std::string>& disable);
++
+ // Uses dlopen(RTLD_NOLOAD) to give the already-loaded runtime the relative path
+ // the OpenXR loader will use. This avoids reopening paths containing "." or
+ // ".." that the file broker rejects. Returns true on success; skips absolute
+@@ -48,7 +80,8 @@ bool AliasRuntimeLibraryForLoader(const std::string& manifest_path,
+ 
+ // Pre-sandbox hook for the XR Device Service (kXrCompositing) on Linux: maps
+ // the OpenXR loader and active runtime in before the sandbox seals, and
+-// brokers the manifest paths, runtime library, Vulkan ICD and DRM nodes.
++// brokers the manifest paths, runtime library, Vulkan ICD and DRM nodes,
++// including a Vulkan driver named through the loader's environment.
+ bool XrPreSandboxHook(sandbox::policy::SandboxLinux::Options options);
+ 
+ }  // namespace vr
+diff --git a/content/services/isolated_xr_device/xr_sandbox_hook_linux_unittest.cc b/content/services/isolated_xr_device/xr_sandbox_hook_linux_unittest.cc
+index 127349d..55a687f 100644
+--- a/content/services/isolated_xr_device/xr_sandbox_hook_linux_unittest.cc
++++ b/content/services/isolated_xr_device/xr_sandbox_hook_linux_unittest.cc
+@@ -9,6 +9,7 @@
+ 
+ #include <optional>
+ #include <string>
++#include <vector>
+ 
+ #include "base/files/file_path.h"
+ #include "base/files/file_util.h"
+@@ -127,4 +128,119 @@ TEST(XrSandboxHookLinuxTest, RejectsManifestWithoutLibrary) {
+   EXPECT_FALSE(ParseXrRuntimeManifest(R"({"runtime": {"library_path": ""}})"));
+ }
+ 
++TEST(XrSandboxHookLinuxTest, ParseVulkanDriverManifest) {
++  EXPECT_EQ("/run/host/usr/lib/libvulkan_freedreno.so",
++            ParseVulkanDriverManifest(R"({
++    "file_format_version": "1.0.1",
++    "ICD": {
++      "library_path": "/run/host/usr/lib/libvulkan_freedreno.so",
++      "api_version": "1.4.363"
++    }
++  })"));
++  EXPECT_EQ("../lib/libvulkan_x.so",
++            ParseVulkanDriverManifest(R"({"file_format_version": "1.0.0",
++                "ICD": {"library_path": "../lib/libvulkan_x.so",
++                        "api_version": "1.3.0"}})"));
++  EXPECT_FALSE(ParseVulkanDriverManifest("not json"));
++  EXPECT_FALSE(ParseVulkanDriverManifest(
++      R"({"file_format_version": "1.0.0", "ICD": {"api_version": "1"}})"));
++  EXPECT_FALSE(ParseVulkanDriverManifest(R"({"file_format_version": "1.0.0",
++      "ICD": {"library_path": "", "api_version": "1"}})"));
++  EXPECT_FALSE(ParseVulkanDriverManifest(R"({"file_format_version": "1.0.0",
++      "layer": {"library_path": "libVkLayer_x.so", "api_version": "1"}})"));
++}
++
++// Manifests the loader skips name nothing to grant or pre-warm.
++TEST(XrSandboxHookLinuxTest, ParseVulkanDriverManifestFollowsLoaderChecks) {
++  // No file_format_version, no api_version.
++  EXPECT_FALSE(ParseVulkanDriverManifest(
++      R"({"ICD": {"library_path": "/l.so", "api_version": "1"}})"));
++  EXPECT_FALSE(ParseVulkanDriverManifest(
++      R"({"file_format_version": "1.0.0", "ICD": {"library_path": "/l.so"}})"));
++  // An escaped NUL would make dlopen() and the broker see another name.
++  EXPECT_FALSE(ParseVulkanDriverManifest(R"({"file_format_version": "1.0.0",
++      "ICD": {"library_path": "/l.so\u0000x", "api_version": "1"}})"));
++  // library_arch must be this process's.
++  const char* own_arch = sizeof(void*) == 8 ? "64" : "32";
++  const char* other_arch = sizeof(void*) == 8 ? "32" : "64";
++  auto with_arch = [](const char* arch) {
++    return std::string(R"({"file_format_version": "1.0.1", "ICD": {
++        "library_path": "/l.so", "api_version": "1", "library_arch": ")") +
++           arch + R"("}})";
++  };
++  EXPECT_EQ("/l.so", ParseVulkanDriverManifest(with_arch(own_arch)));
++  EXPECT_FALSE(ParseVulkanDriverManifest(with_arch(other_arch)));
++}
++
++TEST(XrSandboxHookLinuxTest, VulkanDriverManifestEntriesFollowTheLoader) {
++  using Entries = std::vector<std::string>;
++  const std::optional<std::string> unset;
++  EXPECT_EQ(Entries({"/a.json", "/b"}),
++            GetVulkanDriverManifestEntries("/a.json:/b", "/c.json", "/d"));
++  // The older name only when the newer one is unset.
++  EXPECT_EQ(Entries({"/c.json"}),
++            GetVulkanDriverManifestEntries(unset, "/c.json", "/d"));
++  // The additive variable only when neither replaces the search.
++  EXPECT_EQ(Entries({"/d", "/e.json"}),
++            GetVulkanDriverManifestEntries(unset, unset, "/d::/e.json"));
++  EXPECT_EQ(Entries(), GetVulkanDriverManifestEntries(unset, unset, unset));
++  // Set to the empty string still replaces the search: nothing is added.
++  EXPECT_EQ(Entries(), GetVulkanDriverManifestEntries("", "/c.json", "/d"));
++  // Entries are not trimmed: the loader keeps spaces.
++  EXPECT_EQ(Entries({" /a.json", "/b c/ "}),
++            GetVulkanDriverManifestEntries(" /a.json:/b c/ ", unset, unset));
++}
++
++TEST(XrSandboxHookLinuxTest, VulkanDriverFiltersFollowTheLoader) {
++  const std::optional<std::string> unset;
++  const std::string name = "freedreno_host_icd-0123.json";
++  EXPECT_TRUE(IsVulkanDriverManifestSelected(name, unset, unset));
++  EXPECT_FALSE(IsVulkanDriverManifestSelected(name, unset, "*"));
++  EXPECT_FALSE(IsVulkanDriverManifestSelected(name, unset, "FREEDRENO*"));
++  EXPECT_FALSE(IsVulkanDriverManifestSelected(name, unset, "*0123.json"));
++  EXPECT_FALSE(IsVulkanDriverManifestSelected(name, unset, "x,*host*"));
++  EXPECT_TRUE(IsVulkanDriverManifestSelected(name, unset, "radeon*"));
++  // Exact without '*', and no trimming.
++  EXPECT_TRUE(IsVulkanDriverManifestSelected(name, unset, "freedreno"));
++  EXPECT_TRUE(IsVulkanDriverManifestSelected(name, unset, " " + name));
++  // Select wins over disable; a select that does not match drops the driver.
++  EXPECT_TRUE(IsVulkanDriverManifestSelected(name, "*host*", "*"));
++  EXPECT_FALSE(IsVulkanDriverManifestSelected(name, "radeon*", unset));
++}
++
++// Review 23 (R23-04): the loader's special tokens, empty tokens and limits.
++TEST(XrSandboxHookLinuxTest, VulkanDriverFilterTokensFollowTheLoader) {
++  const std::optional<std::string> unset;
++  const std::string name = "radeon_icd.json";
++  // ~all~ (any case) selects and disables every driver.
++  EXPECT_TRUE(IsVulkanDriverManifestSelected(name, "~all~", unset));
++  EXPECT_TRUE(IsVulkanDriverManifestSelected(name, "~ALL~", "*"));
++  EXPECT_FALSE(IsVulkanDriverManifestSelected(name, unset, "~all~"));
++  EXPECT_FALSE(IsVulkanDriverManifestSelected(name, unset, "**"));
++  // Other "~" tokens match nothing.
++  EXPECT_FALSE(IsVulkanDriverManifestSelected(name, "~implicit~", unset));
++  EXPECT_TRUE(IsVulkanDriverManifestSelected(name, unset, "~explicit~"));
++  // Only empty tokens: no filter, so nothing is dropped.
++  EXPECT_TRUE(IsVulkanDriverManifestSelected(name, ",,", unset));
++  EXPECT_TRUE(IsVulkanDriverManifestSelected(name, unset, ",,"));
++  EXPECT_TRUE(IsVulkanDriverManifestSelected(name, ",radeon*,", unset));
++  // Only the first 16 tokens count; empty ones are not tokens.
++  std::string sixteen;
++  for (int i = 0; i < 16; ++i) {
++    sixteen += std::string("x") + static_cast<char>('a' + i) + ",";
++  }
++  EXPECT_FALSE(IsVulkanDriverManifestSelected(name, sixteen + "radeon*", unset));
++  EXPECT_TRUE(IsVulkanDriverManifestSelected(
++      name, ",,,,,,x1,x2,x3,x4,x5,x6,x7,x8,x9,x10,x11,x12,x13,x14,x15,radeon*",
++      unset));
++  // A filter longer than the name matches nothing, even a special one.
++  EXPECT_TRUE(IsVulkanDriverManifestSelected("a.js", unset, "~all~"));
++  // A token is cut to 255 bytes after its '*'s are stripped.
++  EXPECT_FALSE(IsVulkanDriverManifestSelected(
++      name, "radeon_icd.json" + std::string(300, 'x'), unset));
++  const std::string long_name = std::string(255, 'a') + ".json";
++  EXPECT_TRUE(IsVulkanDriverManifestSelected(
++      long_name, std::string(255, 'a') + "zzz*", unset));
++}
++
+ }  // namespace vr

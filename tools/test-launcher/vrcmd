@@ -1,0 +1,18 @@
+#!/usr/bin/env python3
+# Stub of SteamVR's vrcmd for the launcher test: --settings-int / --set-settings-int on
+# a copy of steamvr.vrsettings ($STUB_SETTINGS); every call is appended to $STUB_LOG.
+import json, os, sys
+open(os.environ['STUB_LOG'], 'a').write(' '.join(sys.argv[1:]) + '\n')
+if os.environ.get('STUB_DOWN'):
+    sys.exit(0)          # vrserver unreachable: prints nothing
+p = os.environ['STUB_SETTINGS']
+d = json.load(open(p))
+op, name = sys.argv[1], sys.argv[2]
+sec, key = name.rsplit('.', 1)
+if op == '--settings-int':
+    v = d.get(sec, {}).get(key)
+    if v is not None:
+        print(f'{name}={v}')
+elif op == '--set-settings-int':
+    d.setdefault(sec, {})[key] = int(sys.argv[3])
+    json.dump(d, open(p, 'w'), indent=3)

@@ -1,0 +1,12 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=@APP_NAME@
+GenericName=Web Browser
+Comment=Chromium with hardware video decode and WebXR for the Steam Frame
+Exec=@EXEC@ %U
+Icon=@APP_ID@
+Terminal=false
+StartupNotify=true
+Categories=Network;WebBrowser;
+Keywords=chromium;browser;webxr;vr;video;

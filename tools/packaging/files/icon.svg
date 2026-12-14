@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <!-- Chromium Frame: an original mark (a visor outline over a play triangle), not Chromium's logo. -->
+  <rect x="4" y="4" width="120" height="120" rx="28" fill="#1f2a44"/>
+  <path d="M20 50 q0-14 14-14 h60 q14 0 14 14 v22 q0 14-14 14 h-16 l-8-10 h-12 l-8 10 h-16 q-14 0-14-14z"
+        fill="none" stroke="#8fb8ff" stroke-width="7" stroke-linejoin="round"/>
+  <path d="M56 48 l20 12 l-20 12z" fill="#ffffff"/>
+</svg>

@@ -1,0 +1,103 @@
+chromium-frame 0020: WebXR: antialiased layers resolve into the runtime's image whatever its alpha
+
+What: when the explicit MSAA resolve's destination (the OpenXR shared image)
+and the page's buffer differ in alpha (alpha:false page: RGB8 multisampled
+renderbuffer, RGBX8 back color buffer; OpenXR on Linux hands out BGRA8),
+XRWebGLDrawingBuffer::UseSharedBuffer() attaches the back color buffer, not
+the shared image, as the resolve target, and DoneWithSharedBuffer() copies
+it into the shared image with CopySubTextureCHROMIUM after the resolve.
+Matching formats (alpha:true, or a runtime image without alpha) keep the
+upstream path: resolve straight into the shared image, no copy.
+The page's buffers keep the format its alpha attribute asks for (an
+earlier version of this patch switched the multisampled buffer to RGBA8,
+which gave alpha:false pages an alpha channel; dropped).
+Why: with the launcher's flags (no GL_EXT_multisampled_render_to_texture)
+antialiasing is an explicit BlitFramebuffer resolve. GLES 3 and ANGLE
+(Format::EquivalentForBlit, angle formatutils.cpp: RGBA8 = BGRA8, RGB8 =
+RGBX8) refuse a multisampled blit between RGB8 and BGRA8, so with
+{alpha:false} every frame logged "GL_INVALID_OPERATION: glBlitFramebuffer:
+Attempt to blit from a multisampled framebuffer and the bounds or format of
+the color buffer don't match" and nothing reached the eye
+(512 such lines in one run with alpha:false and antialias; none with
+alpha:false without antialias, with alpha:true or in the
+framebufferScaleFactor runs, so it is not the bounds). RGB8 -> RGBX8 is a
+valid resolve; the copy RGBX8 -> BGRA8 writes alpha 1, i.e. the opaque picture
+an alpha:false page should give.
+Cost: one extra full-size copy per frame, alpha:false + antialias only.
+Origin: new for chromium-frame (tools/test-xr finding).
+
+diff --git a/third_party/blink/renderer/platform/graphics/gpu/xr_webgl_drawing_buffer.cc b/third_party/blink/renderer/platform/graphics/gpu/xr_webgl_drawing_buffer.cc
+index 1b844ff..536b26c 100644
+--- a/third_party/blink/renderer/platform/graphics/gpu/xr_webgl_drawing_buffer.cc
++++ b/third_party/blink/renderer/platform/graphics/gpu/xr_webgl_drawing_buffer.cc
+@@ -276,6 +276,19 @@ void XRWebGLDrawingBuffer::UseSharedBuffer(
+                                           /*readonly=*/false);
+   buffer_shared_image_ = buffer_shared_image;
+ 
++  // chromium-frame: the explicit resolve is a BlitFramebuffer, which GLES 3 /
++  // ANGLE only allow between equivalent formats (RGBA8 = BGRA8,
++  // RGB8 = RGBX8). An alpha:false layer draws into an RGB8 multisampled
++  // buffer and the runtime's image is BGRA8 (OpenXR on Linux), so every
++  // resolve failed with GL_INVALID_OPERATION and the eye showed no picture.
++  // The page keeps the buffer its alpha attribute asks for (no alpha channel
++  // to blend against); on a mismatch the resolve goes into the back color
++  // buffer, which has the page's format (RGBX8 / RGBA8), and
++  // DoneWithSharedBuffer() copies that into the runtime's image.
++  resolve_via_back_buffer_ =
++      WantExplicitResolve() &&
++      alpha_ != buffer_shared_image->format().HasAlpha();
++
+   if (WantExplicitResolve()) {
+     // Bind the shared texture to the destination framebuffer of
+     // the explicit resolve step.
+@@ -294,9 +307,11 @@ void XRWebGLDrawingBuffer::UseSharedBuffer(
+         shared_buffer_scoped_access_->texture_id(), 0, sample_count_);
+   } else {
+     // Explicit resolve, screen space antialiasing, or no antialiasing.
+-    gl->FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+-                             GL_TEXTURE_2D,
+-                             shared_buffer_scoped_access_->texture_id(), 0);
++    gl->FramebufferTexture2D(
++        GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
++        resolve_via_back_buffer_ ? back_color_buffer_->texture_id()
++                                 : shared_buffer_scoped_access_->texture_id(),
++        0);
+   }
+ 
+   if (!framebuffer_complete_checked_for_sharedbuffer_) {
+@@ -328,6 +343,20 @@ XRWebGLDrawingBuffer::DoneWithSharedBuffer() {
+ 
+   gpu::gles2::GLES2Interface* gl = drawing_buffer_->ContextGL();
+ 
++  if (resolve_via_back_buffer_) {
++    // chromium-frame: see UseSharedBuffer(). The copy converts the format;
++    // from RGBX8 the runtime's image gets alpha 1 (opaque), as an alpha:false
++    // page should look.
++    const gfx::Size shared_size = buffer_shared_image_->size();
++    gl->CopySubTextureCHROMIUM(
++        back_color_buffer_->texture_id(), 0, GL_TEXTURE_2D,
++        shared_buffer_scoped_access_->texture_id(), 0, 0, 0, 0, 0,
++        std::min(size_.width(), shared_size.width()),
++        std::min(size_.height(), shared_size.height()), GL_FALSE, GL_FALSE,
++        GL_FALSE);
++    resolve_via_back_buffer_ = false;
++  }
++
+   // Discard the depth and stencil attachments since we're done with them.
+   // Don't discard the color buffer, we do need this rendered into the
+   // shared buffer.
+diff --git a/third_party/blink/renderer/platform/graphics/gpu/xr_webgl_drawing_buffer.h b/third_party/blink/renderer/platform/graphics/gpu/xr_webgl_drawing_buffer.h
+index 623ea7a..6c9c4bd 100644
+--- a/third_party/blink/renderer/platform/graphics/gpu/xr_webgl_drawing_buffer.h
++++ b/third_party/blink/renderer/platform/graphics/gpu/xr_webgl_drawing_buffer.h
+@@ -135,6 +135,10 @@ class PLATFORM_EXPORT XRWebGLDrawingBuffer
+   const GLuint framebuffer_ = 0;
+   GLuint resolved_framebuffer_ = 0;
+   GLuint multisample_renderbuffer_ = 0;
++  // chromium-frame: the current shared buffer's format differs from the
++  // page's (alpha) format; the explicit resolve goes into
++  // |back_color_buffer_| and is copied into the shared buffer.
++  bool resolve_via_back_buffer_ = false;
+   scoped_refptr<ColorBuffer> back_color_buffer_;
+   scoped_refptr<ColorBuffer> front_color_buffer_;
+   GLuint depth_stencil_buffer_ = 0;

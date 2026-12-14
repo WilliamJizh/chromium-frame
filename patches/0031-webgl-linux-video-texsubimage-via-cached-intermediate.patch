@@ -1,0 +1,346 @@
+chromium-frame 0031: WebGL on Linux: texSubImage2D(video) through the player's cached RGBA SharedImage
+
+What: on Linux, texSubImage2D(TEXTURE_2D, level, x, y, RGBA|RGB,
+UNSIGNED_BYTE, video) of a GPU-resident frame (hardware decoder output,
+0021's test) converts the frame into the player's RGBA intermediate
+SharedImage, the same one texImage2D(video) uses (0004,
+CopyVideoFrameTexturesToGLTextureViaIntermediateSI, through the
+WebMediaPlayer's VideoFrameSharedImageCache), and copies it into the existing
+level with one CopySubTextureCHROMIUM at (x, y). New function
+CopyVideoFrameTexturesToGLSubTextureViaIntermediateSI in
+webgl_rendering_context_base.cc; WebGLTexture::LevelInternalFormat (the
+level record 0021 keeps). Taken only when all of these hold, otherwise the
+call goes where it went before (0021's accelerated-snapshot path or the CPU
+path):
+- the conditions texImage2D(video)'s copy path requires: default source
+  rect (no UNPACK_SKIP_*, full width/height), TEXTURE_2D, depth 1, no
+  frame transform, the context's unpackColorSpace srgb, CanUseTexImageViaGPU,
+  ESSL3 external-image support when the format needs it;
+- type UNSIGNED_BYTE, and the format/type pair is the level's (0021:
+  WebGLTexture::SubImageFormatMatchesLevel; no record = ordinary validated
+  upload);
+- the level's recorded internal format is RGBA, RGBA8, SRGB8_ALPHA8, RGB,
+  RGB8 or SRGB8;
+- the frame's visible size equals its natural size (the copy writes the
+  visible rect; WebGL's upload size is the natural size; anamorphic frames
+  keep the old path);
+- the frame's SharedImage is top-left (the helper returns false for any
+  other origin as well, instead of a DCHECK);
+- the old path's colour step is the identity for this frame and unpack state
+  (OldVideoUploadColorStepIsIdentity):
+  UNPACK_COLORSPACE_CONVERSION_WEBGL NONE (the old path re-tags the same RGB
+  values as sRGB), or the frame's RGB colour space (CompatRGBColorSpace) is
+  sRGB to Skia: BT.709 and BT.601/SMPTE 170M SDR frames, untagged frames.
+  BT.2020 SDR, PQ and HLG frames with the default conversion keep the old
+  path, which converts them to sRGB (NOTES table).
+The copy runs under the same state protection as TexImageViaGPU, the upload
+it replaces: pixel-local storage interrupted, TEXTURE_2D
+binding restored, unpack state reset to the defaults during the copy.
+Why: the accelerated-snapshot path (VideoFrameAcceleratedSnapshotPool ->
+PaintCanvasVideoRenderer::Paint -> TexImageStaticBitmapImage) created and
+destroyed a frame-sized RGBA SharedImage on every call
+(PaintCanvasVideoRenderer's VideoTextureBacking is recycled only when nothing
+else holds it, and something does; who is not established). Build 2, traced
+at 120 Hz: 4K `sub` 58.5 SharedImage creations per second, p50 2.2 ms each on
+the GPU main thread, 66 fps; 6K 10-bit `sub` 57 per second, p50 6.3 ms, 60
+fps with SteamVR throttling every frame. The new path allocates nothing per
+call: the intermediate SharedImage is reused while the frame size, format and
+colour space stay the same (VideoFrameSharedImageCache), and with 0030 a
+frame already converted (by either call) is not converted again.
+Lifetime: the page's texture is an ordinary GL texture that the copy writes;
+the page never holds the intermediate. The intermediate is the player's and
+is rewritten only after the GL read of the previous copy has finished
+(UpdateSyncToken with the end-of-access token, which the next raster write
+waits for). A page that keeps an older VideoFrame alive (WebCodecs, or
+`new VideoFrame(video)`) holds that frame's own buffer, not the
+intermediate, so nothing it holds is overwritten. A WebCodecs VideoFrame has
+no player cache: it gets a cache local to the call (as texImage2D does), one
+SharedImage per call, as before.
+Behaviour: the pixels are the old path's. Both paths convert the frame with
+the same PaintCanvasVideoRenderer::CopyVideoFrameToSharedImage into an
+8-bit image tagged CompatRGBColorSpace; the old path then draws it unchanged
+and, only with the default UNPACK_COLORSPACE_CONVERSION_WEBGL, converts it to
+sRGB (StaticBitmapImageTransform::ConvertToColorSpace), which is the
+identity exactly in the cases above. UNPACK_FLIP_Y_WEBGL flips the copied
+rect. Alpha: for a multi-planar frame of an opaque format (NV12, P010) the
+copy does no alpha operation (alpha is exactly 1 after the
+conversion, so premultiplying or dividing by it changed nothing); other
+frames premultiply/unpremultiply as texImage2D. An out-of-range offset is
+INVALID_VALUE from CopySubTextureCHROMIUM, as from TexSubImage2D, with a
+different message.
+Risk: the format list, SRGB8_ALPHA8 and RGB destinations through
+CopySubTextureCHROMIUM on ANGLE/Vulkan (the texImage2D path already uses the
+same copy for those formats); that Skia's draw between two equal
+SkColorSpaces leaves 8-bit values unchanged (Skia is not in the reference
+tree; cc/paint relies on SkColorSpace::Equals the same way).
+Origin: new for chromium-frame.
+
+diff --git a/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.cc b/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.cc
+index 9fa3055..0833b64 100644
+--- a/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.cc
++++ b/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.cc
+@@ -166,6 +166,7 @@
+ #include "third_party/blink/renderer/platform/wtf/text/format.h"
+ #include "third_party/blink/renderer/platform/wtf/text/string_builder.h"
+ #include "third_party/blink/renderer/platform/wtf/text/string_utf8_adaptor.h"
++#include "third_party/skia/include/core/SkColorSpace.h"
+ #include "third_party/skia/include/core/SkColorType.h"
+ #include "third_party/skia/include/core/SkImage.h"
+ #include "third_party/skia/include/gpu/ganesh/GrTypes.h"
+@@ -377,6 +378,125 @@ bool CopyVideoFrameTexturesToGLTextureViaIntermediateSI(
+   return true;
+ }
+ 
++#if BUILDFLAG(IS_LINUX)
++// Review 7 (31-1): whether the old texSubImage2D(video) path's colour step is
++// the identity for `frame`. That path (VideoFrameAcceleratedSnapshotPool ->
++// PaintCanvasVideoRenderer::Paint -> TexImageStaticBitmapImage) converts the
++// frame into an RGB image tagged frame.CompatRGBColorSpace() with the same
++// CopyVideoFrameToSharedImage() as the copy below, draws it unchanged (same
++// colour space; with UNPACK_COLORSPACE_CONVERSION_WEBGL = NONE it is
++// re-tagged sRGB first, SkImage::reinterpretColorSpace, values unchanged),
++// and then, only when the conversion is requested, converts it to the
++// unpack colour space (sRGB) in StaticBitmapImageTransform::ConvertToColorSpace:
++// skipped when the gfx colour spaces are equal, otherwise a Skia draw from
++// CompatRGBColorSpace().ToSkColorSpace() to sRGB, which leaves the values
++// unchanged when the two SkColorSpaces are equal (same transfer function and
++// gamut; gfx maps the BT.709, SMPTE 170M and BT.2020 10/12-bit transfers to
++// the sRGB curve, ui/gfx/color_space.cc GetTransferFunction). The copy below
++// never converts, so it matches the old path exactly when this returns true.
++bool OldVideoUploadColorStepIsIdentity(const media::VideoFrame& frame,
++                                       bool unpack_colorspace_conversion) {
++  if (!unpack_colorspace_conversion) {
++    return true;  // NONE: re-tagged as sRGB, values as converted.
++  }
++  const gfx::ColorSpace rgb = frame.CompatRGBColorSpace();
++  if (rgb == gfx::ColorSpace::CreateSRGB()) {
++    return true;  // ConvertToColorSpace returns the image unchanged.
++  }
++  const sk_sp<SkColorSpace> sk_rgb = rgb.ToSkColorSpace();
++  return sk_rgb &&
++         SkColorSpace::Equals(sk_rgb.get(), SkColorSpace::MakeSRGB().get());
++}
++
++// chromium-frame 0031: texSubImage2D(video) of a GPU-resident frame. The
++// same conversion into the player's cached RGBA SharedImage as texImage2D
++// (above, shared through `rgb_si_cache`, so a frame converted for either call
++// is converted once), then one CopySubTextureCHROMIUM into the existing level
++// at (xoffset, yoffset). The level is not redefined. Replaces, for this case,
++// the accelerated-snapshot path (VideoFrameAcceleratedSnapshotPool +
++// PaintCanvasVideoRenderer), which created and destroyed a frame-sized RGBA
++// SharedImage on every call on the Steam Frame (build 2: 58 per second at
++// 4K, 2.2 ms each on the GPU main thread; 6.3 ms at 6K).
++bool CopyVideoFrameTexturesToGLSubTextureViaIntermediateSI(
++    viz::RasterContextProvider* raster_context_provider,
++    gpu::gles2::GLES2Interface* destination_gl,
++    scoped_refptr<media::VideoFrame> video_frame,
++    media::VideoFrameSharedImageCache* rgb_si_cache,
++    unsigned int target,
++    unsigned int texture,
++    int level,
++    int xoffset,
++    int yoffset,
++    SkAlphaType dst_alpha_type,
++    GrSurfaceOrigin dst_origin) {
++  DCHECK(video_frame);
++  CHECK(video_frame->HasSharedImage());
++  CHECK(destination_gl);
++  CHECK(rgb_si_cache);
++
++  if (!raster_context_provider) {
++    return false;
++  }
++  // Review 7 (31-4): the conversion below is only known to keep the picture
++  // upright for a top-left source (texImage2D's copy path DCHECKs the same);
++  // the caller checks this too, a bottom-left source goes the old way.
++  if (video_frame->shared_image()->surface_origin() !=
++      kTopLeft_GrSurfaceOrigin) {
++    return false;
++  }
++
++  // Same request as CopyVideoFrameTexturesToGLTextureViaIntermediateSI, so
++  // both calls use (and reuse) the same cached SharedImage.
++  gpu::SharedImageUsageSet src_usage =
++      gpu::SHARED_IMAGE_USAGE_GLES2_READ | gpu::SHARED_IMAGE_USAGE_RASTER_WRITE;
++  auto [rgb_shared_image, rgb_sync_token, status] =
++      rgb_si_cache->GetOrCreateSharedImage(
++          video_frame.get(), raster_context_provider, src_usage,
++          viz::SkColorTypeToSinglePlaneSharedImageFormat(kN32_SkColorType),
++          kPremul_SkAlphaType, video_frame->CompatRGBColorSpace());
++  CHECK(rgb_shared_image);
++
++  gpu::SyncToken sync_token = rgb_sync_token;
++  if (status !=
++      media::VideoFrameSharedImageCache::Status::kMatchedVideoFrameId) {
++    sync_token = media::PaintCanvasVideoRenderer::CopyVideoFrameToSharedImage(
++        raster_context_provider, video_frame, rgb_shared_image, rgb_sync_token,
++        /*use_visible_rect=*/false);
++    // 0030 (review 7, 30-1): written; only now may a later upload of this
++    // frame skip the conversion.
++    rgb_si_cache->SetWrittenVideoFrame(video_frame->unique_id(), sync_token);
++  }
++
++  // As GLES2Implementation::CopySharedImageToGLTextureViaTextureCopy, with
++  // the destination offset that it does not take. Review 8 (8-5): no alpha
++  // operation for a multi-planar frame of an opaque format; its conversion
++  // writes alpha exactly 1, so multiplying or dividing by it changes nothing
++  // (as in CopyVideoFrameTexturesToGLTextureViaIntermediateSI, 0030).
++  const bool opaque_source =
++      video_frame->shared_image()->format().is_multi_plane() &&
++      media::IsOpaque(video_frame->format());
++  const gfx::Rect& src_rect = video_frame->visible_rect();
++  const bool do_premultiply_alpha =
++      !opaque_source && dst_alpha_type == kPremul_SkAlphaType &&
++      rgb_shared_image->alpha_type() == kUnpremul_SkAlphaType;
++  const bool do_unpremultiply_alpha =
++      !opaque_source && dst_alpha_type == kUnpremul_SkAlphaType &&
++      rgb_shared_image->alpha_type() == kPremul_SkAlphaType;
++  const bool do_flip_y = rgb_shared_image->surface_origin() != dst_origin;
++  std::unique_ptr<gpu::SharedImageTexture> si_texture =
++      rgb_shared_image->CreateGLTexture(destination_gl);
++  std::unique_ptr<gpu::SharedImageTexture::ScopedAccess> si_access =
++      si_texture->BeginAccess(sync_token, /*readonly=*/true);
++  destination_gl->CopySubTextureCHROMIUM(
++      si_access->texture_id(), 0, target, texture, level, xoffset, yoffset,
++      src_rect.x(), src_rect.y(), src_rect.width(), src_rect.height(),
++      do_flip_y, do_premultiply_alpha, do_unpremultiply_alpha);
++  rgb_si_cache->UpdateSyncToken(
++      gpu::SharedImageTexture::ScopedAccess::EndAccess(std::move(si_access)));
++  return true;
++}
++#endif  // BUILDFLAG(IS_LINUX)
++
+ constexpr base::TimeDelta kDurationBetweenRestoreAttempts = base::Seconds(1);
+ const int kMaxGLErrorsAllowedToConsole = 256;
+ 
+@@ -6768,6 +6888,56 @@ void WebGLRenderingContextBase::TexImageHelperMediaVideoFrame(
+       CanUseTexImageViaGPU(params) && transform == media::kNoTransformation &&
+       unpack_color_space_is_srgb;
+ 
++#if BUILDFLAG(IS_LINUX)
++  // chromium-frame 0031: texSubImage2D(video) of a GPU-resident frame into a
++  // level recorded as 8-bit RGBA or RGB, under the conditions texImage2D's
++  // copy path above requires, plus: the call's format/type pair is the
++  // level's (0021, review 3 T11; no record = ordinary validated upload), the
++  // frame's visible size is its natural size (the copy writes the visible
++  // rect; WebGL uploads the natural size), its SharedImage is top-left
++  // (review 7, 31-4), and the old path's colour step would leave the values
++  // unchanged (review 7, 31-1: UNPACK_COLORSPACE_CONVERSION_WEBGL NONE, or a
++  // frame whose RGB colour space is sRGB to Skia, e.g. BT.709 and BT.601 SDR;
++  // BT.2020 and PQ/HLG frames with the default conversion keep the old path).
++  // Copied at the offset; see
++  // CopyVideoFrameTexturesToGLSubTextureViaIntermediateSI().
++  bool use_copy_sub_texture_chromium = false;
++  if (params.function_id == kTexSubImage2D && source_image_rect_is_default &&
++      params.depth.value_or(1) == 1 && GL_TEXTURE_2D == params.target &&
++      params.type == GL_UNSIGNED_BYTE && CanUseTexImageViaGPU(params) &&
++      transform == media::kNoTransformation && unpack_color_space_is_srgb &&
++      media_video_frame->HasSharedImage() &&
++      !(media_video_frame->HasMappableSharedImage() &&
++        !media_video_frame->HasNativeMappableSharedImage()) &&
++      media_video_frame->visible_rect().size() ==
++          media_video_frame->natural_size() &&
++      media_video_frame->shared_image()->surface_origin() ==
++          kTopLeft_GrSurfaceOrigin &&
++      OldVideoUploadColorStepIsIdentity(*media_video_frame,
++                                        params.unpack_colorspace_conversion) &&
++      texture->SubImageFormatMatchesLevel(params.target, params.level,
++                                          params.format, params.type)) {
++    const GLenum level_internalformat =
++        texture->LevelInternalFormat(params.target, params.level);
++    switch (level_internalformat) {
++      case GL_RGBA:
++      case GL_RGBA8:
++      case GL_SRGB8_ALPHA8:
++      case GL_RGB:
++      case GL_RGB8:
++      case GL_SRGB8:
++        use_copy_sub_texture_chromium =
++            have_image_external_essl3 ||
++            !(caps.egl_image_external &&
++              Extensions3DUtil::CopyTextureCHROMIUMNeedsESSL3(
++                  level_internalformat));
++        break;
++      default:
++        break;
++    }
++  }
++#endif  // BUILDFLAG(IS_LINUX)
++
+   // Callers may chose to provide a renderer which ensures that generated
+   // intermediates will be cached across TexImage calls for the same frame.
+   std::unique_ptr<media::PaintCanvasVideoRenderer> local_video_renderer;
+@@ -6903,6 +7073,35 @@ void WebGLRenderingContextBase::TexImageHelperMediaVideoFrame(
+       }
+     }
+   }
++#if BUILDFLAG(IS_LINUX)
++  else if (use_copy_sub_texture_chromium) {
++    viz::RasterContextProvider* raster_context_provider = nullptr;
++    if (auto wrapper = SharedGpuContext::ContextProviderWrapper()) {
++      raster_context_provider =
++          wrapper->ContextProvider().RasterContextProvider();
++    }
++    // Review 7 (31-3): the same state protection as TexImageViaGPU(), the
++    // upload this replaces: an active pixel-local-storage pass is
++    // interrupted around the copy, the TEXTURE_2D binding is restored after
++    // it, and the unpack state (alignment; WebGL2 row length, image height,
++    // skips) is reset to the defaults during the copy, because
++    // CopySubTextureCHROMIUM can fall back to a draw-and-readback that uploads
++    // with the context's unpack state. A texture-to-texture copy reads no
++    // client memory, so the page's unpack state has nothing else to act on
++    // (the old path ignored ROW_LENGTH/ALIGNMENT for this source as well, and
++    // non-zero SKIP_PIXELS/ROWS are excluded above).
++    ScopedPixelLocalStorageInterrupt scoped_pls_interrupt(this);
++    ScopedTexture2DRestorer restorer(this);
++    ScopedUnpackParametersResetRestore temporary_reset_unpack(this);
++    if (CopyVideoFrameTexturesToGLSubTextureViaIntermediateSI(
++            raster_context_provider, ContextGL(), media_video_frame,
++            rgb_si_cache, params.target, texture->Object(), params.level,
++            params.xoffset, params.yoffset, params.GetDestinationAlphaType(),
++            params.GetDestinationOrigin())) {
++      return;
++    }
++  }
++#endif  // BUILDFLAG(IS_LINUX)
+ 
+   // TODO(crbug.com/1175907): Double check that the premultiply alpha settings
+   // are all correct below. When we go through the CanvasResourceProvider for
+diff --git a/third_party/blink/renderer/modules/webgl/webgl_texture.cc b/third_party/blink/renderer/modules/webgl/webgl_texture.cc
+index 61a883e..1d3aec7 100644
+--- a/third_party/blink/renderer/modules/webgl/webgl_texture.cc
++++ b/third_party/blink/renderer/modules/webgl/webgl_texture.cc
+@@ -203,6 +203,19 @@ bool WebGLTexture::SubImageFormatMatchesLevel(GLenum target,
+   return false;
+ }
+ 
++GLenum WebGLTexture::LevelInternalFormat(GLenum target, GLint level) const {
++  const int face = MapTargetToIndex(target);
++  if (face < 0) {
++    return 0;
++  }
++  for (const LevelSpec& spec : level_specs_) {
++    if (spec.face == face && spec.level == level) {
++      return spec.internalformat;
++    }
++  }
++  return 0;
++}
++
+ GLint WebGLTexture::ComputeLevelCount(GLsizei width,
+                                       GLsizei height,
+                                       GLsizei depth) {
+diff --git a/third_party/blink/renderer/modules/webgl/webgl_texture.h b/third_party/blink/renderer/modules/webgl/webgl_texture.h
+index 49bcdc9..1149f07 100644
+--- a/third_party/blink/renderer/modules/webgl/webgl_texture.h
++++ b/third_party/blink/renderer/modules/webgl/webgl_texture.h
+@@ -80,6 +80,9 @@ class WebGLTexture : public WebGLObject {
+                                   GLint level,
+                                   GLenum format,
+                                   GLenum type) const;
++  // chromium-frame 0031: the internal format recorded for the level, 0 if
++  // there is no record.
++  GLenum LevelInternalFormat(GLenum target, GLint level) const;
+ 
+  protected:
+   // Constructor for WebGLUnownedTexture.

@@ -1,0 +1,63 @@
+# GN arguments for chromium-frame: Chromium 159.0.8154.58 + patches/series,
+# cross-compiled for the Steam Frame (linux/arm64) on an x86-64 Linux host.
+# Copy unchanged to src/out/frame/args.gn, then `gn gen out/frame`.
+#
+# Development profile: release code, fast relink (not official, not component,
+# no LTO/PGO/CFI), minimal symbols. A release build with LTO comes later.
+#
+# Sources: union of yellkell/frameplayer tools/webxr/build-frame-chromium.sh
+# (Chromium XR 157) and mmis1000/chromium-webxr-steam-frame build/build.sh
+# (158.0.8127.107). Every argument below was checked against the
+# declare_args() blocks of the 159.0.8154.58 tag (file named per line).
+# Dropped from the references: enable_nacl (NaCl is gone from 159:
+# components/nacl and ppapi no longer exist, so GN would warn "no effect").
+
+# --- target ------------------------------------------------------------------
+target_os = "linux"            # BUILDCONFIG.gn; Frame runs SteamOS (glibc Linux)
+target_cpu = "arm64"           # BUILDCONFIG.gn; Snapdragon 8 Gen 3 (SM8650)
+
+# --- build type: fast iteration ----------------------------------------------
+is_debug = false               # BUILDCONFIG.gn; release code, like the references
+is_component_build = false     # BUILDCONFIG.gn; one `chrome` binary to copy to the headset
+is_official_build = false      # BUILDCONFIG.gn; no ThinLTO/CFI/PGO (compiler.gni, pgo.gni) -> fast relink
+dcheck_always_on = false       # build/config/dcheck_always_on.gni; both references set it
+symbol_level = 0               # build/config/compiler/compiler.gni; minimal symbols, fast link
+blink_symbol_level = 0         # third_party/blink/renderer/config.gni; same, for Blink
+v8_symbol_level = 0            # v8/gni/v8.gni; same, for V8
+treat_warnings_as_errors = false  # build/config/compiler/compiler.gni; a new warning in a
+                                  # patched file must not stop a multi-hour build
+
+# --- build system: local only ------------------------------------------------
+use_remoteexec = false         # build/toolchain/rbe.gni; no Google RBE access
+use_siso = true                # build/toolchain/siso.gni; both references build with siso
+                               # (local); set false to fall back to ninja
+
+# --- codecs ------------------------------------------------------------------
+proprietary_codecs = true      # build/config/features.gni; H.264/AAC/MP4 demuxing
+ffmpeg_branding = "Chrome"     # third_party/ffmpeg/ffmpeg_options.gni; Chrome codec set in ffmpeg
+enable_hevc_parser_and_hw_decoder = true
+                               # media/media_options.gni; already the Linux default with
+                               # proprietary_codecs, set explicitly so HEVC can't silently
+                               # disappear (it also drives enable_platform_hevc)
+enable_platform_hevc = true    # media/media_options.gni; HEVC demuxing (MP4/MSE), defaults
+                               # to the line above; explicit for the same reason
+
+# --- hardware video decode: V4L2 on, VA-API off -------------------------------
+use_v4l2_codec = true          # media/gpu/args.gni; the Frame's Qualcomm iris decoder is a
+                               # stateful V4L2 device (/dev/video-dec0); see patches/series
+use_vaapi = false              # media/gpu/args.gni; no VA-API driver on the Frame, and with
+                               # both on Chromium prefers VA-API (mmis1000, saphid PR #6)
+use_av1_hw_decoder = true      # media/gpu/args.gni; AV1 on iris ("AV01", SteamOS 0.5.11
+                               # driver). Default is false once use_vaapi = false. Needs
+                               # patch 0007; without it, set false (the stateless delegate
+                               # needs kernel UAPI >= 6.5, the bullseye sysroot has 6.1)
+use_v4l2_stateless_av1_decoder = false
+                               # media/gpu/args.gni as added by patch 0007 (mmis1000 recipe):
+                               # build stateful AV1 only, not the stateless delegate
+
+# --- WebXR -------------------------------------------------------------------
+enable_openxr = true           # device/vr/buildflags/buildflags.gni; already the default on
+                               # Linux when DEPS var checkout_openxr is true (default for
+                               # checkout_linux); explicit so a checkout without
+                               # third_party/openxr fails loudly instead of building without XR
+                               # (both references print this arg after gn gen to check it)

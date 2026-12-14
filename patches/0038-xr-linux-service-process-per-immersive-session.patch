@@ -1,0 +1,789 @@
+chromium-frame 0038: WebXR (Linux): the XR service process retires after an immersive session
+
+What: on Linux with OpenXR, the XR device service's utility process
+retires itself once it has destroyed the XrInstance of an immersive
+session, so the next session starts in a new process. The browser side
+is 159's, unchanged: it sees an ordinary service loss and recovers the
+way it does after a crash.
+1. OpenXrDevice::OnSessionEnded() is where teardown is complete: the
+   render loop has stopped (xrDestroySession, DestroyVulkanState),
+   xrDestroyInstance has run, OnExitPresent has been sent and the
+   ShutdownSession reply written. If it destroyed an instance, it then
+   runs a callback set by IsolatedXRRuntimeProvider.
+   A start that fails after the instance was adopted (render loop,
+   Viz context, shared images, xrCreateSession and later) does not reach
+   OnSessionEnded() in 159, which keeps the instance for the next
+   request. With the feature on, OnRequestSessionResult() runs
+   OnSessionEnded() itself after joining the render loop, so the
+   process retires there too; the page's request is rejected once.
+   The device keeps this setting for its lifetime, separately from the
+   one-shot callback.
+2. In that same task, IsolatedXRRuntimeProvider::RetireProcess() asks
+   XrDeviceService::RetireProcess() to retire. The service closes its
+   own pipe (XRDeviceService) and every other runtime provider in the
+   process. The provider then answers a pending RequestSession with
+   null, closes its XRRuntime pipe and runtime event listener
+   (VRDeviceBase::CloseRuntimePipe), stops polling and drops its client.
+   A message the browser sent to the old process but that has not been
+   dispatched (a new RequestSession racing the end) is dropped with its
+   pipe. The browser then drops the reply callback, and
+   VRServiceImpl::SessionRequestData rejects the page's request.
+   OnExitPresent and the reply were written before the close, but the
+   browser may handle the provider loss (step 3) first and destroy the
+   runtime's endpoints before dispatching them; runtime removal then
+   ends the session (159's handling of a service loss).
+3. ServiceFactory deletes the service in a later task (the pipe was
+   closed locally). Its destructor closes the remaining provider pipe;
+   the browser's IsolatedVRDeviceProvider::OnServerError() removes the
+   runtime and launches a new service process. With no service left,
+   UtilityThreadImpl::OnServiceTerminated posts ShutDownProcess and the
+   old process exits. Until then, no provider in it can create an
+   instance: a RequestDevices already queued on the caller's provider
+   pipe is still dispatched but returns at once, as does the poll.
+4. ~OpenXrDevice runs the same callback when it destroys a session's
+   instance: the device poll found the headset gone during a session
+   (xrGetSystem failed), or the browser dropped the provider while a
+   session ran (the last page closed). A polling instance alone does
+   not retire the process: it creates no Vulkan state in vrclient (from
+   the crash analysis; not tested separately).
+5. The replacement's first xrCreateInstance can run while SteamVR still
+   holds the old process. In 159, if that first try fails, no device poll
+   is ever scheduled and WebXR is gone until the browser restarts. With
+   the feature on, the provider runs the OpenXR setup again after 5, 10
+   and 20 s, then every 60 s, each time with a new platform helper (so
+   the extension list is enumerated again), until it succeeds. A setup
+   whose instance was created but whose extension list lacks an
+   extension every instance is created with (XR_KHR_vulkan_enable2)
+   counts as failed: the enumeration failed on that attempt, and 159
+   would keep the empty list for the process's lifetime. Retries stop
+   on results another attempt cannot change: XR_ERROR_RUNTIME_UNAVAILABLE
+   (the loader found no active runtime) and XR_ERROR_EXTENSION_NOT_PRESENT
+   (the runtime lacks XR_KHR_vulkan_enable2); OpenXrPlatformHelperLinux
+   keeps the result.
+Not retired:
+- once a test hook has been bound (XRDeviceService::BindHookForTesting):
+  the OpenXR mock lives in the process; the exemption lasts for the
+  service's lifetime;
+- in single-process mode (the service is not in a utility process,
+  --type is not "utility"): ending "the process" would not end it.
+Kill switch: --disable-features=XrServiceProcessPerImmersiveSession
+(enabled by default; only on Linux builds with OpenXR). With the feature
+off, behaviour is 159's.
+Why: SteamVR's client library (vrclient.so 2.19.5) keeps Vulkan state for
+the whole process across xrDestroyInstance() / xrCreateInstance(): volk's
+VkInstance and function table, and its shared resources' export device
+and semaphores. Chromium 159 keeps the XR process for the browser's
+lifetime and creates a new XrInstance, VkInstance and VkDevice for each
+session, and after a session it creates a polling instance again in the
+same process. The second session in one process therefore uses the
+first one's freed handles. On the Frame this crashed the XR process
+(SIGSEGV in Mesa __vk_sync_wait via vrclient's SharedResource::
+WaitSemaphore, or SIGABRT in xrCreateVulkanDeviceKHR via the loader), or
+the session started without frames ("wait on semaphores failed ... -13").
+This happened in 12 of 12 processes with two or more sessions in the
+observed window, across three Chromium-based browsers and both Mesa
+builds. No single-session process crashed.
+Costs (accepted):
+- Each session after the first starts a new utility process (OpenXR
+  loader, xrCreateInstance, device poll) after the previous one ends.
+  Until the new process reports its runtime, requestSession is rejected
+  as after a stock service loss, isSessionSupported answers false, and
+  pages get devicechange (runtime removed, then added back).
+- A page that navigates while presenting and requests a session at once
+  in the next page (159's request deferred behind the old session's
+  shutdown) is rejected once: the deferred request goes to the old
+  process, which has closed its pipes. A second request works once the
+  new process is ready.
+Residual:
+- Browser tests with an OpenXR test hook keep one process (no
+  retirement), so they do not exercise this path. A test of the
+  rotation would have to bind the hook again in each new process.
+- XR_SESSION_STATE_LOSS_PENDING is handled as in 159 (ignored): if the
+  runtime reports session loss before READY and nothing follows, the
+  page's request never settles. Not seen with SteamVR. Ending the start
+  there needs the pending start tracked through the render loop's Viz
+  context reply (version 3 of this patch reset the session while that
+  reply was outstanding and was withdrawn), so it is left out.
+- Other extension-enumeration failures go unnoticed, as in 159: the
+  enumeration reports no result, so only a list without the required
+  extension is caught.
+Origin: new for chromium-frame. Replaces version 1 of 0038 (a
+browser-side restart state machine).
+
+diff --git a/content/services/isolated_xr_device/xr_device_service.cc b/content/services/isolated_xr_device/xr_device_service.cc
+index f4f1dd5..4895922 100644
+--- a/content/services/isolated_xr_device/xr_device_service.cc
++++ b/content/services/isolated_xr_device/xr_device_service.cc
+@@ -5,10 +5,13 @@
+ #include "content/services/isolated_xr_device/xr_device_service.h"
+ 
+ #include "base/check_is_test.h"
++#include "base/command_line.h"
+ #include "base/task/single_thread_task_runner.h"
+ #include "build/build_config.h"
++#include "content/public/common/content_switches.h"
+ #include "content/services/isolated_xr_device/xr_runtime_provider.h"
+ #include "device/vr/buildflags/buildflags.h"
++#include "device/vr/public/cpp/features.h"
+ #include "mojo/public/cpp/bindings/self_owned_receiver.h"
+ 
+ #if BUILDFLAG(IS_WIN)
+@@ -21,6 +24,18 @@
+ 
+ namespace device {
+ 
++#if BUILDFLAG(IS_LINUX) && BUILDFLAG(ENABLE_OPENXR)
++namespace {
++// Retirement ends the process, so it is only on in a utility child process.
++// In single-process mode the service runs on a thread of the browser process,
++// which retirement would not end, and 159's behaviour is kept.
++bool RunsInUtilityProcess() {
++  return base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII(
++             ::switches::kProcessType) == ::switches::kUtilityProcess;
++}
++}  // namespace
++#endif
++
+ XrDeviceService::XrDeviceService(
+     mojo::PendingReceiver<device::mojom::XRDeviceService> receiver,
+     scoped_refptr<base::SingleThreadTaskRunner> io_task_runner)
+@@ -31,20 +46,80 @@ XrDeviceService::XrDeviceService(
+ #endif  // BUILDFLAG(IS_WIN)
+ }
+ 
+-XrDeviceService::~XrDeviceService() = default;
++XrDeviceService::~XrDeviceService() {
++#if BUILDFLAG(IS_LINUX) && BUILDFLAG(ENABLE_OPENXR)
++  if (retired_) {
++    weak_ptr_factory_.InvalidateWeakPtrs();
++    // The browser sees each provider pipe close and starts a new process.
++    for (auto& provider : providers_) {
++      if (provider) {
++        provider->Close();
++      }
++    }
++  }
++#endif
++}
+ 
+ void XrDeviceService::BindRuntimeProvider(
+     mojo::PendingReceiver<mojom::IsolatedXRRuntimeProvider> receiver,
+     mojo::PendingRemote<mojom::XRDeviceServiceHost> device_service_host) {
++#if BUILDFLAG(IS_LINUX) && BUILDFLAG(ENABLE_OPENXR)
++  if (base::FeatureList::IsEnabled(
++          features::kXrServiceProcessPerImmersiveSession) &&
++      RunsInUtilityProcess()) {
++    // Not reached once retired (the service pipe is closed then).
++    std::erase_if(providers_, [](const auto& p) { return !p; });
++    providers_.push_back(mojo::MakeSelfOwnedReceiver(
++        std::make_unique<IsolatedXRRuntimeProvider>(
++            std::move(device_service_host), io_task_runner_,
++            base::BindRepeating(&XrDeviceService::TryRetireProcess,
++                                weak_ptr_factory_.GetWeakPtr())),
++        std::move(receiver)));
++    return;
++  }
++#endif
+   mojo::MakeSelfOwnedReceiver(
+       std::make_unique<IsolatedXRRuntimeProvider>(
+           std::move(device_service_host), io_task_runner_),
+       std::move(receiver));
+ }
+ 
++#if BUILDFLAG(IS_LINUX) && BUILDFLAG(ENABLE_OPENXR)
++bool XrDeviceService::RetireProcess(IsolatedXRRuntimeProvider* caller) {
++  if (test_hook_bound_) {
++    return false;
++  }
++  if (retired_) {
++    // Re-entered from a provider closed below; nothing more to do.
++    return true;
++  }
++  retired_ = true;
++  receiver_.reset();
++  // Any other provider bound in this process goes now, with its runtime: it
++  // must not start a session here. The caller is on the stack and closes its
++  // own runtime pipe; its provider pipe closes with this service.
++  for (auto& provider : providers_) {
++    if (provider && provider->impl() != caller) {
++      provider->Close();
++    }
++  }
++  return true;
++}
++
++// static
++bool XrDeviceService::TryRetireProcess(base::WeakPtr<XrDeviceService> service,
++                                       IsolatedXRRuntimeProvider* caller) {
++  // A provider outliving the service (destroyed at its close) needs no more.
++  return service && service->RetireProcess(caller);
++}
++#endif
++
+ void XrDeviceService::BindHookForTesting(
+     mojo::ScopedMessagePipeHandle receiver) {
+   CHECK_IS_TEST();
++#if BUILDFLAG(IS_LINUX) && BUILDFLAG(ENABLE_OPENXR)
++  test_hook_bound_ = true;
++#endif
+ #if BUILDFLAG(ENABLE_OPENXR)
+   OpenXrPlatformHelper::BindHookForTesting(std::move(receiver));
+ #endif  // BUILDFLAG(ENABLE_OPENXR)
+diff --git a/content/services/isolated_xr_device/xr_device_service.h b/content/services/isolated_xr_device/xr_device_service.h
+index 9f68a61..5052bf8 100644
+--- a/content/services/isolated_xr_device/xr_device_service.h
++++ b/content/services/isolated_xr_device/xr_device_service.h
+@@ -5,12 +5,20 @@
+ #ifndef CONTENT_SERVICES_ISOLATED_XR_DEVICE_XR_DEVICE_SERVICE_H_
+ #define CONTENT_SERVICES_ISOLATED_XR_DEVICE_XR_DEVICE_SERVICE_H_
+ 
++#include <vector>
++
++#include "base/memory/weak_ptr.h"
+ #include "base/task/single_thread_task_runner.h"
++#include "build/build_config.h"
++#include "device/vr/buildflags/buildflags.h"
+ #include "device/vr/public/mojom/isolated_xr_service.mojom.h"
+ #include "mojo/public/cpp/bindings/pending_receiver.h"
+ #include "mojo/public/cpp/bindings/receiver.h"
++#include "mojo/public/cpp/bindings/self_owned_receiver.h"
+ #include "mojo/public/cpp/system/message_pipe.h"
+ 
++class IsolatedXRRuntimeProvider;
++
+ namespace device {
+ 
+ class XrDeviceService : public mojom::XRDeviceService {
+@@ -32,8 +40,34 @@ class XrDeviceService : public mojom::XRDeviceService {
+       override;
+   void BindHookForTesting(mojo::ScopedMessagePipeHandle receiver) override;
+ 
++#if BUILDFLAG(IS_LINUX) && BUILDFLAG(ENABLE_OPENXR)
++  // Linux, kXrServiceProcessPerImmersiveSession: called by a runtime provider
++  // (`caller`) once this process has destroyed an XrInstance. In the calling
++  // task it closes the service pipe and every other provider, so the browser
++  // sees a service loss and binds its next provider in a new process; the
++  // caller closes its own runtime pipe. The service factory then deletes
++  // `this` (a later task), which closes the caller's provider pipe, and the
++  // utility process shuts down because it runs no service any more. Until
++  // then a RequestDevices already queued on the caller's provider pipe can
++  // still be dispatched; it returns at once (the provider's retired guard).
++  // Returns false, and does nothing, once a test hook has been bound: the
++  // OpenXR mock lives in this process, and the exemption lasts for the
++  // service's lifetime (it is not cleared when the hook disconnects).
++  bool RetireProcess(IsolatedXRRuntimeProvider* caller);
++  static bool TryRetireProcess(base::WeakPtr<XrDeviceService> service,
++                               IsolatedXRRuntimeProvider* caller);
++
++  bool test_hook_bound_ = false;
++  bool retired_ = false;
++  std::vector<mojo::SelfOwnedReceiverRef<mojom::IsolatedXRRuntimeProvider>>
++      providers_;
++#endif
++
+   mojo::Receiver<mojom::XRDeviceService> receiver_;
+   scoped_refptr<base::SingleThreadTaskRunner> io_task_runner_;
++#if BUILDFLAG(IS_LINUX) && BUILDFLAG(ENABLE_OPENXR)
++  base::WeakPtrFactory<XrDeviceService> weak_ptr_factory_{this};
++#endif
+ };
+ 
+ }  // namespace device
+diff --git a/content/services/isolated_xr_device/xr_runtime_provider.cc b/content/services/isolated_xr_device/xr_runtime_provider.cc
+index 95828ec..076ab59 100644
+--- a/content/services/isolated_xr_device/xr_runtime_provider.cc
++++ b/content/services/isolated_xr_device/xr_runtime_provider.cc
+@@ -4,6 +4,8 @@
+ 
+ #include "content/services/isolated_xr_device/xr_runtime_provider.h"
+ 
++#include <array>
++
+ #include "base/command_line.h"
+ #include "base/functional/bind.h"
+ #include "base/strings/string_util.h"
+@@ -35,6 +37,21 @@ namespace {
+ // Poll for device add/remove every 5 seconds.
+ constexpr base::TimeDelta kTimeBetweenPollingEvents = base::Seconds(5);
+ 
++// Set once this process has destroyed an XrInstance with retirement enabled:
++// no provider in it may create another one.
++bool g_process_retired = false;
++
++#if BUILDFLAG(ENABLE_OPENXR) && BUILDFLAG(IS_DESKTOP_OPENXR) && \
++    BUILDFLAG(IS_LINUX)
++// Setup results that another attempt cannot change: the loader found no
++// active runtime (159 stops there too), or the runtime lacks an extension an
++// instance is always created with (XR_KHR_vulkan_enable2).
++bool IsTerminalOpenXrSetupResult(XrResult result) {
++  return result == XR_ERROR_RUNTIME_UNAVAILABLE ||
++         result == XR_ERROR_EXTENSION_NOT_PRESENT;
++}
++#endif
++
+ template <typename VrDeviceT>
+ std::unique_ptr<VrDeviceT> CreateDevice() {
+   return std::make_unique<VrDeviceT>();
+@@ -99,6 +116,9 @@ void SetRuntimeStatus(
+ // runtime) should be enabled at once, so this chooses the most preferred among
+ // available options.
+ void IsolatedXRRuntimeProvider::PollForDeviceChanges() {
++  if (g_process_retired) {
++    return;
++  }
+   // If none of the following runtimes are enabled, we'll get an error for
+   // 'preferred_device_enabled' being unused, thus [[maybe_unused]].
+   [[maybe_unused]] bool preferred_device_enabled = false;
+@@ -139,6 +159,29 @@ void IsolatedXRRuntimeProvider::SetupPollingForDeviceChanges() {
+ #endif
+     should_check_openxr_ = openxr_platform_helper_->EnsureInitialized() &&
+                            openxr_platform_helper_->IsApiAvailable();
++#if BUILDFLAG(IS_LINUX)
++    // On Linux IsApiAvailable() creates the polling XrInstance. A replacement
++    // process can start while the runtime is still releasing the previous
++    // one, and 159 never polls again after a failed first try. With
++    // retirement on, try the whole setup again later (with a new platform
++    // helper, so the extension list is enumerated again), backing off.
++    if (retire_process_ && openxr_platform_helper_->EnsureInitialized()) {
++      auto* linux_helper = static_cast<device::OpenXrPlatformHelperLinux*>(
++          openxr_platform_helper_.get());
++      // The instance was created, but the extension list lacks what it was
++      // created with: the enumeration failed on this attempt (159 keeps
++      // such a list). Set up again; this helper and its instance go then.
++      if (should_check_openxr_ &&
++          !linux_helper->ExtensionListHasRequiredExtensions()) {
++        should_check_openxr_ = false;
++      }
++      if (!should_check_openxr_ &&
++          !IsTerminalOpenXrSetupResult(
++              linux_helper->polling_instance_result())) {
++        ScheduleOpenXrSetupRetry();
++      }
++    }
++#endif
+     any_runtimes_available |= should_check_openxr_;
+   }
+ #endif
+@@ -152,6 +195,11 @@ void IsolatedXRRuntimeProvider::SetupPollingForDeviceChanges() {
+ void IsolatedXRRuntimeProvider::RequestDevices(
+     mojo::PendingRemote<device::mojom::IsolatedXRRuntimeProviderClient>
+         client) {
++  if (g_process_retired) {
++    // Dropped: the browser sees this provider's pipe close when the retired
++    // process lets go of it, and starts a new process.
++    return;
++  }
+   // Start polling to detect devices being added/removed.
+   client_.Bind(std::move(client));
+   SetupPollingForDeviceChanges();
+@@ -176,6 +224,13 @@ void IsolatedXRRuntimeProvider::SetOpenXrRuntimeStatus(RuntimeStatus status) {
+                        },
+                        std::move(factory_async), openxr_platform_helper_.get()),
+                    &openxr_device_);
++#if BUILDFLAG(IS_LINUX)
++  if (status == RuntimeStatus::kEnable && openxr_device_ && retire_process_) {
++    openxr_device_->SetInstanceDestroyedCallback(
++        base::BindOnce(&IsolatedXRRuntimeProvider::RetireProcess,
++                       weak_ptr_factory_.GetWeakPtr()));
++  }
++#endif
+ }
+ 
+ // A repeating callback to CreateContextProviderAsync is created in
+@@ -227,8 +282,10 @@ void IsolatedXRRuntimeProvider::CreateContextProviderAsync(
+ 
+ IsolatedXRRuntimeProvider::IsolatedXRRuntimeProvider(
+     mojo::PendingRemote<device::mojom::XRDeviceServiceHost> device_service_host,
+-    scoped_refptr<base::SingleThreadTaskRunner> io_task_runner)
+-    : device_service_host_(std::move(device_service_host)),
++    scoped_refptr<base::SingleThreadTaskRunner> io_task_runner,
++    RetireProcessCallback retire_process)
++    : retire_process_(std::move(retire_process)),
++      device_service_host_(std::move(device_service_host)),
+       io_task_runner_(std::move(io_task_runner)) {}
+ 
+ IsolatedXRRuntimeProvider::~IsolatedXRRuntimeProvider() {
+@@ -238,3 +295,43 @@ IsolatedXRRuntimeProvider::~IsolatedXRRuntimeProvider() {
+   openxr_platform_helper_.reset();
+ #endif
+ }
++
++#if BUILDFLAG(ENABLE_OPENXR) && BUILDFLAG(IS_DESKTOP_OPENXR) && \
++    BUILDFLAG(IS_LINUX)
++void IsolatedXRRuntimeProvider::ScheduleOpenXrSetupRetry() {
++  constexpr std::array<base::TimeDelta, 3> kBackoff = {
++      base::Seconds(5), base::Seconds(10), base::Seconds(20)};
++  const base::TimeDelta delay = openxr_setup_retries_ < kBackoff.size()
++                                    ? kBackoff[openxr_setup_retries_]
++                                    : base::Seconds(60);
++  ++openxr_setup_retries_;
++  base::SingleThreadTaskRunner::GetCurrentDefault()->PostDelayedTask(
++      FROM_HERE,
++      base::BindOnce(&IsolatedXRRuntimeProvider::RetryOpenXrSetup,
++                     weak_ptr_factory_.GetWeakPtr()),
++      delay);
++}
++
++void IsolatedXRRuntimeProvider::RetryOpenXrSetup() {
++  if (g_process_retired) {
++    return;
++  }
++  // Polls on success, schedules the next retry otherwise.
++  SetupPollingForDeviceChanges();
++}
++#endif
++
++void IsolatedXRRuntimeProvider::RetireProcess() {
++  if (!retire_process_ || !retire_process_.Run(this)) {
++    return;
++  }
++  g_process_retired = true;
++#if BUILDFLAG(ENABLE_OPENXR) && BUILDFLAG(IS_DESKTOP_OPENXR) && \
++    BUILDFLAG(IS_LINUX)
++  if (openxr_device_) {
++    openxr_device_->CloseForProcessRetirement();
++  }
++#endif
++  weak_ptr_factory_.InvalidateWeakPtrs();  // no more polls
++  client_.reset();
++}
+diff --git a/content/services/isolated_xr_device/xr_runtime_provider.h b/content/services/isolated_xr_device/xr_runtime_provider.h
+index 5712fa1..1e1740a 100644
+--- a/content/services/isolated_xr_device/xr_runtime_provider.h
++++ b/content/services/isolated_xr_device/xr_runtime_provider.h
+@@ -7,6 +7,7 @@
+ 
+ #include <memory>
+ 
++#include "base/functional/callback.h"
+ #include "base/task/single_thread_task_runner.h"
+ #include "build/build_config.h"
+ #include "device/vr/buildflags/buildflags.h"
+@@ -32,10 +33,16 @@ class Gpu;
+ class IsolatedXRRuntimeProvider final
+     : public device::mojom::IsolatedXRRuntimeProvider {
+  public:
++  // `retire_process` (Linux, may be null): asks the XR device service to retire
++  // this process, naming the provider that asks; returns false if it will not
++  // (a test hook is bound).
++  using RetireProcessCallback =
++      base::RepeatingCallback<bool(IsolatedXRRuntimeProvider*)>;
+   explicit IsolatedXRRuntimeProvider(
+       mojo::PendingRemote<device::mojom::XRDeviceServiceHost>
+           device_service_host,
+-      scoped_refptr<base::SingleThreadTaskRunner> io_task_runner);
++      scoped_refptr<base::SingleThreadTaskRunner> io_task_runner,
++      RetireProcessCallback retire_process = {});
+   ~IsolatedXRRuntimeProvider() override;
+ 
+   void RequestDevices(
+@@ -48,6 +55,12 @@ class IsolatedXRRuntimeProvider final
+   void PollForDeviceChanges();
+   void SetupPollingForDeviceChanges();
+ 
++  // Linux: this process has destroyed an XrInstance and must not create
++  // another; stop polling and ask the service to retire the process.
++  void RetireProcess();
++
++  RetireProcessCallback retire_process_;
++
+ #if BUILDFLAG(ENABLE_OPENXR) && BUILDFLAG(IS_DESKTOP_OPENXR)
+   bool IsOpenXrHardwareAvailable();
+   void SetOpenXrRuntimeStatus(RuntimeStatus status);
+@@ -56,6 +69,15 @@ class IsolatedXRRuntimeProvider final
+ 
+   bool should_check_openxr_ = false;
+ 
++#if BUILDFLAG(IS_LINUX)
++  // Linux, with retirement on: the OpenXR setup failed (no polling instance,
++  // or its extension list is incomplete) for a reason that may clear; try it
++  // again later, backing off (5, 10, 20 s, then every 60 s).
++  void ScheduleOpenXrSetupRetry();
++  void RetryOpenXrSetup();
++  size_t openxr_setup_retries_ = 0;
++#endif
++
+   // Must outlive OpenXrDevice.
+   std::unique_ptr<device::OpenXrPlatformHelper> openxr_platform_helper_;
+ 
+diff --git a/device/vr/openxr/linux/openxr_platform_helper_linux.cc b/device/vr/openxr/linux/openxr_platform_helper_linux.cc
+index 7cb471a..f5a9e3d 100644
+--- a/device/vr/openxr/linux/openxr_platform_helper_linux.cc
++++ b/device/vr/openxr/linux/openxr_platform_helper_linux.cc
+@@ -4,6 +4,7 @@
+ 
+ #include "device/vr/openxr/linux/openxr_platform_helper_linux.h"
+ 
++#include <algorithm>
+ #include <utility>
+ #include <vector>
+ 
+@@ -93,7 +94,20 @@ bool OpenXrPlatformHelperLinux::EnsurePollingInstance() {
+   // rather than recreating one every 5 seconds. A session adopts this same
+   // instance (see CreateInstance) and destroys it when it ends.
+   XrInstance instance = XR_NULL_HANDLE;
+-  return XR_SUCCEEDED(OpenXrPlatformHelper::CreateInstance(&instance, nullptr));
++  polling_instance_result_ =
++      OpenXrPlatformHelper::CreateInstance(&instance, nullptr);
++  return XR_SUCCEEDED(polling_instance_result_);
++}
++
++bool OpenXrPlatformHelperLinux::ExtensionListHasRequiredExtensions() const {
++  // The extensions CreateInstance() requests without consulting the list.
++  std::vector<const char*> required;
++  OpenXrPlatformHelper::GetRequiredExtensions(required);
++  OpenXrGraphicsBinding::GetRequiredExtensions(required);
++  const OpenXrExtensionEnumeration* extensions = GetExtensionEnumeration();
++  return std::ranges::all_of(required, [extensions](const char* extension) {
++    return extensions->ExtensionSupported(extension);
++  });
+ }
+ 
+ bool OpenXrPlatformHelperLinux::IsApiAvailable() {
+diff --git a/device/vr/openxr/linux/openxr_platform_helper_linux.h b/device/vr/openxr/linux/openxr_platform_helper_linux.h
+index 0215a76..899c86d 100644
+--- a/device/vr/openxr/linux/openxr_platform_helper_linux.h
++++ b/device/vr/openxr/linux/openxr_platform_helper_linux.h
+@@ -47,6 +47,16 @@ class DEVICE_VR_EXPORT OpenXrPlatformHelperLinux : public OpenXrPlatformHelper {
+   using OpenXrPlatformHelper::CreateInstance;  // unhide 1-arg overload
+   XrResult CreateInstance(XrInstance* instance, void* create_info) override;
+ 
++  // The result of the last attempt to create the polling instance
++  // (XR_SUCCESS if none was made).
++  XrResult polling_instance_result() const { return polling_instance_result_; }
++
++  // Whether this helper's extension list (enumerated once, when it was
++  // initialized) names every extension an instance is created with
++  // unconditionally (XR_KHR_vulkan_enable2). If an instance was created but
++  // the list lacks them, the enumeration failed. Requires EnsureInitialized().
++  bool ExtensionListHasRequiredExtensions() const;
++
+  protected:
+   // OpenXrPlatformHelper:
+   bool Initialize() override;
+@@ -56,6 +66,8 @@ class DEVICE_VR_EXPORT OpenXrPlatformHelperLinux : public OpenXrPlatformHelper {
+   // live one if there is any (the base class stores it in xr_instance_).
+   // Returns true if xr_instance_ is usable afterward.
+   bool EnsurePollingInstance();
++
++  XrResult polling_instance_result_ = XR_SUCCESS;
+ };
+ 
+ }  // namespace device
+diff --git a/device/vr/openxr/openxr_device.cc b/device/vr/openxr/openxr_device.cc
+index dbea035..c8fa454 100644
+--- a/device/vr/openxr/openxr_device.cc
++++ b/device/vr/openxr/openxr_device.cc
+@@ -117,7 +117,8 @@ OpenXrDevice::~OpenXrDevice() {
+   // any requests.
+   render_loop_.reset();
+ 
+-  if (instance_ != XR_NULL_HANDLE) {
++  const bool destroyed_instance = instance_ != XR_NULL_HANDLE;
++  if (destroyed_instance) {
+     platform_helper_->DestroyInstance(instance_);
+   }
+ 
+@@ -131,6 +132,14 @@ OpenXrDevice::~OpenXrDevice() {
+   if (shutdown_request_callback_) {
+     std::move(shutdown_request_callback_).Run();
+   }
++
++#if BUILDFLAG(IS_LINUX)
++  // Also when a session's instance goes with the device (the device poll found
++  // the headset gone, or the provider is destroyed).
++  if (destroyed_instance && instance_destroyed_callback_) {
++    std::move(instance_destroyed_callback_).Run();
++  }
++#endif
+ }
+ 
+ void OpenXrDevice::RequestSession(
+@@ -186,7 +195,10 @@ void OpenXrDevice::OnCreateInstanceResult(
+     // Reject session request, and call ForceEndSession to ensure that we clean
+     // up any objects that were already created.
+     ForceEndSession(ExitXrPresentReason::kOpenXrStartFailed);
+-    std::move(request_session_callback_).Run(nullptr);
++    // OnSessionEnded() has answered already if it retired the process.
++    if (request_session_callback_) {
++      std::move(request_session_callback_).Run(nullptr);
++    }
+     return;
+   }
+ 
+@@ -224,7 +236,21 @@ void OpenXrDevice::OnRequestSessionResult(
+     // Reject session request, and call ForceEndSession to ensure that we clean
+     // up any objects that were already created.
+     ForceEndSession(ExitXrPresentReason::kOpenXrStartFailed);
+-    std::move(request_session_callback_).Run(nullptr);
++#if BUILDFLAG(IS_LINUX)
++    // ForceEndSession() joined the render loop, but a failed start never runs
++    // OnSessionEnded() (the loop sets its end callback only on success), so
++    // 159 keeps the instance for the next request. The runtime may already
++    // hold state for it (xrCreateSession may have run), so with retirement on,
++    // tear down here, before another request is accepted; the provider then
++    // retires the process unless a test hook keeps it. OnSessionEnded() does
++    // nothing more if it runs again.
++    if (instance_ != XR_NULL_HANDLE && tear_down_after_failed_start_) {
++      OnSessionEnded();
++    }
++#endif
++    if (request_session_callback_) {
++      std::move(request_session_callback_).Run(nullptr);
++    }
+     return;
+   }
+ 
+@@ -271,15 +297,38 @@ void OpenXrDevice::OnSessionEnded() {
+   render_loop_.reset();
+ 
+   extension_helper_.reset();
+-  if (instance_ != XR_NULL_HANDLE) {
++  const bool destroyed_instance = instance_ != XR_NULL_HANDLE;
++  if (destroyed_instance) {
+     platform_helper_->DestroyInstance(instance_);
+   }
+ 
+   if (shutdown_request_callback_) {
+     std::move(shutdown_request_callback_).Run();
+   }
++
++#if BUILDFLAG(IS_LINUX)
++  if (destroyed_instance && instance_destroyed_callback_) {
++    std::move(instance_destroyed_callback_).Run();
++  }
++#endif
+ }
+ 
++#if BUILDFLAG(IS_LINUX)
++void OpenXrDevice::SetInstanceDestroyedCallback(base::OnceClosure callback) {
++  instance_destroyed_callback_ = std::move(callback);
++  tear_down_after_failed_start_ = true;
++}
++
++void OpenXrDevice::CloseForProcessRetirement() {
++  // This process creates no further instance: answer what is pending, then
++  // close the runtime pipe in this task, before anything else is dispatched.
++  if (request_session_callback_) {
++    std::move(request_session_callback_).Run(nullptr);
++  }
++  CloseRuntimePipe();
++}
++#endif
++
+ void OpenXrDevice::OnPresentingControllerMojoConnectionError() {
+   ForceEndSession(ExitXrPresentReason::kMojoConnectionError);
+ }
+diff --git a/device/vr/openxr/openxr_device.h b/device/vr/openxr/openxr_device.h
+index 9b3a5c4..99aaf65 100644
+--- a/device/vr/openxr/openxr_device.h
++++ b/device/vr/openxr/openxr_device.h
+@@ -7,6 +7,7 @@
+ 
+ #include <memory>
+ 
++#include "base/functional/callback.h"
+ #include "components/viz/common/gpu/context_provider.h"
+ #include "device/vr/openxr/context_provider_callbacks.h"
+ #include "device/vr/openxr/exit_xr_present_reason.h"
+@@ -39,6 +40,20 @@ class DEVICE_VR_EXPORT OpenXrDevice : public VRDeviceBase,
+       mojom::XRRuntime::RequestSessionCallback callback) override;
+   void ShutdownSession(mojom::XRRuntime::ShutdownSessionCallback) override;
+ 
++#if BUILDFLAG(IS_LINUX)
++  // Run at the end of OnSessionEnded() when it destroyed the XrInstance: the
++  // session, its Vulkan state and the instance are gone, and OnExitPresent and
++  // the ShutdownSession reply have been written. `this` must not be destroyed
++  // from inside the callback. Also run from the destructor if that destroys
++  // the instance. Setting it also makes a failed start tear down the instance,
++  // for the rest of this device's life (the callback itself is one-shot).
++  void SetInstanceDestroyedCallback(base::OnceClosure callback);
++  // For the provider, when this process retires (from that callback): answers a
++  // pending RequestSession with nullptr and closes the XRRuntime pipe, so
++  // nothing more is dispatched to this device.
++  void CloseForProcessRetirement();
++#endif
++
+  private:
+   // XRSessionController
+   void SetFrameDataRestricted(bool restricted) override;
+@@ -72,6 +87,11 @@ class DEVICE_VR_EXPORT OpenXrDevice : public VRDeviceBase,
+ 
+   mojom::XRRuntime::RequestSessionCallback request_session_callback_;
+ 
++#if BUILDFLAG(IS_LINUX)
++  base::OnceClosure instance_destroyed_callback_;
++  bool tear_down_after_failed_start_ = false;
++#endif
++
+   base::WeakPtrFactory<OpenXrDevice> weak_ptr_factory_{this};
+ };
+ 
+diff --git a/device/vr/public/cpp/features.cc b/device/vr/public/cpp/features.cc
+index 16fa1f4..c8562df 100644
+--- a/device/vr/public/cpp/features.cc
++++ b/device/vr/public/cpp/features.cc
+@@ -56,6 +56,11 @@ BASE_FEATURE(kOpenXR,
+ // hit tests or only plane-based ones.
+ BASE_FEATURE(kSpatialEntitesDepthHitTest, base::FEATURE_DISABLED_BY_DEFAULT);
+ 
++#if BUILDFLAG(IS_LINUX)
++BASE_FEATURE(kXrServiceProcessPerImmersiveSession,
++             base::FEATURE_ENABLED_BY_DEFAULT);
++#endif
++
+ #if BUILDFLAG(IS_ANDROID)
+ BASE_FEATURE(kOpenXrAndroidSmoothDepth, base::FEATURE_DISABLED_BY_DEFAULT);
+ BASE_FEATURE(kOpenXrAndroidCubeMap, base::FEATURE_ENABLED_BY_DEFAULT);
+diff --git a/device/vr/public/cpp/features.h b/device/vr/public/cpp/features.h
+index 5638649..44385e1 100644
+--- a/device/vr/public/cpp/features.h
++++ b/device/vr/public/cpp/features.h
+@@ -29,6 +29,14 @@ BASE_DECLARE_FEATURE(kOpenXrAndroidSystemKeyboard);
+ // `IsOpenXrEnabled` and therefore should generally not be queried directly.
+ COMPONENT_EXPORT(VR_FEATURES) BASE_DECLARE_FEATURE(kOpenXR);
+ COMPONENT_EXPORT(VR_FEATURES) BASE_DECLARE_FEATURE(kSpatialEntitesDepthHitTest);
++#if BUILDFLAG(IS_LINUX)
++// Linux: the XR device service process retires itself once it has destroyed
++// the XrInstance of an immersive session, so the next session starts in a new
++// process (SteamVR's client library keeps per-process Vulkan state across
++// xrDestroyInstance/xrCreateInstance).
++COMPONENT_EXPORT(VR_FEATURES)
++BASE_DECLARE_FEATURE(kXrServiceProcessPerImmersiveSession);
++#endif
+ #if BUILDFLAG(IS_ANDROID)
+ COMPONENT_EXPORT(VR_FEATURES) BASE_DECLARE_FEATURE(kOpenXrAndroidSmoothDepth);
+ COMPONENT_EXPORT(VR_FEATURES) BASE_DECLARE_FEATURE(kOpenXrAndroidCubeMap);
+diff --git a/device/vr/vr_device_base.cc b/device/vr/vr_device_base.cc
+index 22eb1e6..9d76c0d 100644
+--- a/device/vr/vr_device_base.cc
++++ b/device/vr/vr_device_base.cc
+@@ -90,4 +90,9 @@ void VRDeviceBase::SetDeviceData(device::mojom::XRDeviceData&& device_data) {
+   device_data_ = std::move(device_data);
+ }
+ 
++void VRDeviceBase::CloseRuntimePipe() {
++  listener_.reset();
++  runtime_receiver_.reset();
++}
++
+ }  // namespace device
+diff --git a/device/vr/vr_device_base.h b/device/vr/vr_device_base.h
+index 05d2923..dcc7f14 100644
+--- a/device/vr/vr_device_base.h
++++ b/device/vr/vr_device_base.h
+@@ -65,6 +65,14 @@ class COMPONENT_EXPORT(DEVICE_VR_BASE) VRDeviceBase : public mojom::XRRuntime {
+   void SetSupportedFeatures(
+       const std::vector<mojom::XRSessionFeature>& features);
+   void SetDeviceData(device::mojom::XRDeviceData&& device_data);
++  // Closes the XRRuntime pipe and the event listener associated with it.
++  // Messages already written (OnExitPresent, replies) are delivered in order
++  // before the close is seen, unless the browser destroys its endpoints first
++  // (it may handle the loss of the provider pipe before them; it then ends
++  // the session through runtime removal). Messages the browser has sent but
++  // this side has not dispatched are dropped with the pipe, and their reply
++  // callbacks are dropped on the browser side.
++  void CloseRuntimePipe();
+ #if BUILDFLAG(IS_WIN)
+   void SetLuid(const CHROME_LUID& luid);
+ #endif

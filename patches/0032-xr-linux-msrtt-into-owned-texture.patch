@@ -1,0 +1,490 @@
+chromium-frame 0032: WebXR on Linux: implicit (MSRTT) resolve into an owned texture, copied into the shared buffer
+
+What: on Linux, when the page's context has GL_EXT_multisampled_render_to_
+texture (anti_aliasing_mode_ == kMSAAImplicitResolve, i.e. the launcher's
+webxr-msrtt=on), XRWebGLDrawingBuffer no longer attaches the shared buffer's
+texture to the page's framebuffer with FramebufferTexture2DMultisampleEXT:
+- UseSharedBuffer(): EnsureMSRTTTarget() allocates, on first use and after a
+  Resize() only, msrtt_texture_ (RGBA8, or RGB8 for alpha:false, the layer's
+  size) and two private framebuffers: msrtt_read_framebuffer_ (the texture
+  single-sampled, copy source) and msrtt_clear_framebuffer_ (the texture
+  MSRTT plus the layer's depth/stencil renderbuffer). It checks both for
+  completeness then (a synchronous query, never per frame) and keeps only a
+  success. If either is incomplete or the storage failed, the layer falls
+  back for good to the explicit resolve (FallBackFromOwnedMSRTTTarget():
+  multisampled renderbuffer and blit, as with the extensions disabled; no
+  antialiasing if the context cannot blit) and logs it.
+  The page's framebuffer gets msrtt_texture_ (MSRTT); the shared buffer goes
+  on resolved_framebuffer_. The frame-start clear goes through
+  msrtt_clear_framebuffer_ (ClearMSRTTTarget()), whose draw buffer is always
+  COLOR_ATTACHMENT0, so a page that left drawBuffers([NONE]) on the opaque
+  framebuffer still gets a cleared colour, not the previous frame; the
+  stencil clear writes all bits.
+- DoneWithSharedBuffer(): invalidates depth/stencil on the page's
+  framebuffer while its render pass is still open (so they are not stored),
+  then copies msrtt_texture_ into the shared buffer: WebGL 2 (ES 3) a 1:1
+  BlitFramebufferCHROMIUM, WebGL 1 (ES 2, where the blit entry point needs
+  equivalent formats and rejects RGB8 -> BGRA8) CopySubTextureCHROMIUM. A
+  shared buffer of another size than the layer is cleared first, so every
+  pixel of it is defined. Then detaches, ends access and returns the token
+  as before.
+- BeginDestruction(): deletes the owned texture and both private
+  framebuffers on the context (22.8 MiB at 3456x1728 per layer otherwise
+  kept until context teardown), nothing else and without changing a
+  binding; ending an access still open (layer destroyed mid-frame), the
+  resolve framebuffer and upstream's renderbuffers are 0033's one teardown
+  path. DoneWithSharedBuffer() returns no image if no access is open.
+Gate: every added line is inside BUILDFLAG(IS_LINUX) (non-Linux builds
+compile the upstream code; the header gains build/build_config.h). On Linux
+with the three MSRTT extensions disabled (launcher default webxr-msrtt=off)
+the mode is kMSAAExplicitResolve or kNone; what then runs of this patch is
+the UseOwnedMSRTTTarget() comparison (anti_aliasing_mode_ ==
+kMSAAImplicitResolve, false) at its eight call sites in BeginDestruction(),
+UseSharedBuffer(), DoneWithSharedBuffer() and Resize(), nothing else: no GL
+call, allocation or query is added or changed. 0020's alpha:false resolve
+via the back buffer is untouched.
+Why: the shared buffer is the OpenXR intermediate, a VkImage Chromium creates
+(usage 23, flags 0) and ANGLE wraps without owning it. Bound for MSRTT, ANGLE
+respecifies a texture it does not own onto a private image (one copy), so the
+intermediate was never written and the headset showed black (NOTES "Depth,
+MSAA and the tiler"). A texture the context owns is created by
+ANGLE itself with the MSRTSS flag: one multisampled-render-to-single-sampled
+pass, which Turnip always renders tiled ("Uses MSRTSS"); build 5 measured
+that pass (into ANGLE's copy) at ~2.0 GPU ms per frame for 4K three.js
+against 5.65-5.99 ms today. The copy into the shared buffer is a transfer on
+WebGL 2 (ANGLE: vkCmdBlitImage for an unscaled blit between blit-capable
+formats; RGBA -> BGRA is a blit) and a draw on WebGL 1.
+Not changed (upstream behaviour, documented in NOTES): with
+OES_draw_buffers_indexed enabled, the clear's ColorMask sets every indexed
+mask and the client restores index 0 only.
+Origin: new for chromium-frame (replaces the withdrawn ANGLE 0032). Its
+teardown block deletes only its own objects and sits before the exported
+colour buffers' loop, so 0033's end-of-function flush comes after it.
+
+diff --git a/third_party/blink/renderer/platform/graphics/gpu/xr_webgl_drawing_buffer.cc b/third_party/blink/renderer/platform/graphics/gpu/xr_webgl_drawing_buffer.cc
+index f3fab2a..adbc7e1 100644
+--- a/third_party/blink/renderer/platform/graphics/gpu/xr_webgl_drawing_buffer.cc
++++ b/third_party/blink/renderer/platform/graphics/gpu/xr_webgl_drawing_buffer.cc
+@@ -164,6 +164,18 @@ void XRWebGLDrawingBuffer::BeginDestruction() {
+   front_color_buffer_ = nullptr;
+   recycled_color_buffer_queue_.clear();
+ 
++#if BUILDFLAG(IS_LINUX)
++  if (UseOwnedMSRTTTarget()) {
++    // chromium-frame (patch 0032): the layer is going away on a context that
++    // may live on; free the owned multisampled target (a 3456x1728 target is
++    // 22.8 MiB) instead of leaving it until context teardown. Only this
++    // mode's own objects: the shared image access, the resolve framebuffer
++    // and upstream's renderbuffers are patch 0033's. No binding changes; on a
++    // lost context these calls do nothing and do no harm.
++    DeleteMSRTTTarget();
++  }
++#endif
++
+   for (auto color_buffer : exported_color_buffers_) {
+     color_buffer->CleanUp();
+   }
+@@ -277,6 +289,15 @@ void XRWebGLDrawingBuffer::UseSharedBuffer(
+                                           /*readonly=*/false);
+   buffer_shared_image_ = buffer_shared_image;
+ 
++#if BUILDFLAG(IS_LINUX)
++  // chromium-frame (patch 0032): allocate and validate the owned target on
++  // first use and after a resize (not per frame); if it cannot be used, this
++  // layer falls back to explicit resolve for good.
++  if (UseOwnedMSRTTTarget() && !EnsureMSRTTTarget()) {
++    FallBackFromOwnedMSRTTTarget();
++  }
++#endif
++
+   // chromium-frame: the explicit resolve is a BlitFramebuffer, which GLES 3 /
+   // ANGLE only allow between equivalent formats (RGBA8 = BGRA8,
+   // RGB8 = RGBX8). An alpha:false layer draws into an RGB8 multisampled
+@@ -302,6 +323,20 @@ void XRWebGLDrawingBuffer::UseSharedBuffer(
+     gl->BindFramebuffer(GL_FRAMEBUFFER, framebuffer_);
+   }
+ 
++#if BUILDFLAG(IS_LINUX)
++  if (UseOwnedMSRTTTarget()) {
++    // chromium-frame (patch 0032): the page draws into |msrtt_texture_|; the
++    // shared buffer is the destination of the copy in DoneWithSharedBuffer().
++    gl->BindFramebuffer(GL_FRAMEBUFFER, resolved_framebuffer_);
++    gl->FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
++                             GL_TEXTURE_2D,
++                             shared_buffer_scoped_access_->texture_id(), 0);
++    gl->BindFramebuffer(GL_FRAMEBUFFER, framebuffer_);
++    gl->FramebufferTexture2DMultisampleEXT(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
++                                           GL_TEXTURE_2D, msrtt_texture_, 0,
++                                           sample_count_);
++  } else
++#endif
+   if (anti_aliasing_mode_ == kMSAAImplicitResolve) {
+     gl->FramebufferTexture2DMultisampleEXT(
+         GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
+@@ -326,6 +361,11 @@ void XRWebGLDrawingBuffer::UseSharedBuffer(
+     gl->BindFramebuffer(GL_FRAMEBUFFER, framebuffer_);
+   }
+ 
++#if BUILDFLAG(IS_LINUX)
++  if (UseOwnedMSRTTTarget()) {
++    ClearMSRTTTarget();
++  } else
++#endif
+   ClearBoundFramebuffer();
+ 
+   DrawingBuffer::Client* client = drawing_buffer_->client();
+@@ -338,6 +378,14 @@ std::unique_ptr<SharedImageHolder>
+ XRWebGLDrawingBuffer::DoneWithSharedBuffer() {
+   DVLOG(3) << __func__;
+ 
++#if BUILDFLAG(IS_LINUX)
++  if (UseOwnedMSRTTTarget() && !shared_buffer_scoped_access_) {
++    // chromium-frame (patch 0032): no access open (patch 0033 ends it when
++    // the layer is torn down mid-frame); nothing to submit.
++    return nullptr;
++  }
++#endif
++
+   ScopedPixelLocalStorageInterrupt scoped_pls_interrupt(
+       drawing_buffer_->client());
+   BindAndResolveDestinationFramebuffer();
+@@ -358,6 +406,22 @@ XRWebGLDrawingBuffer::DoneWithSharedBuffer() {
+     resolve_via_back_buffer_ = false;
+   }
+ 
++#if BUILDFLAG(IS_LINUX)
++  if (UseOwnedMSRTTTarget()) {
++    // chromium-frame (patch 0032): invalidate depth/stencil while the page's
++    // render pass is still the open one, so they are never written to memory
++    // (the copy below ends that pass; the discard further down comes too late
++    // to change its store ops). Not the colour: that is the resolved frame.
++    if (discard_framebuffer_supported_ && (depth_ || stencil_)) {
++      const GLenum kDepthStencil[2] = {GL_DEPTH_ATTACHMENT,
++                                       GL_STENCIL_ATTACHMENT};
++      gl->BindFramebuffer(GL_FRAMEBUFFER, framebuffer_);
++      gl->DiscardFramebufferEXT(GL_FRAMEBUFFER, 2, kDepthStencil);
++    }
++    CopyMSRTTTextureToSharedBuffer();
++  }
++#endif
++
+   // Discard the depth and stencil attachments since we're done with them.
+   // Don't discard the color buffer, we do need this rendered into the
+   // shared buffer.
+@@ -369,6 +433,16 @@ XRWebGLDrawingBuffer::DoneWithSharedBuffer() {
+ 
+   // Detach the shared buffer from the framebuffer to prevent access to an
+   // orphaned attachment.
++#if BUILDFLAG(IS_LINUX)
++  if (UseOwnedMSRTTTarget()) {
++    // chromium-frame (patch 0032): the shared buffer is on
++    // |resolved_framebuffer_|; the owned texture on |framebuffer_| is
++    // detached below as upstream does.
++    gl->BindFramebuffer(GL_FRAMEBUFFER, resolved_framebuffer_);
++    gl->FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
++                             GL_TEXTURE_2D, 0, 0);
++  }
++#endif
+   gl->BindFramebuffer(GL_FRAMEBUFFER, WantExplicitResolve()
+                                           ? resolved_framebuffer_
+                                           : framebuffer_);
+@@ -452,6 +526,14 @@ void XRWebGLDrawingBuffer::Resize(const gfx::Size& new_size) {
+ 
+   size_ = adjusted_size;
+ 
++#if BUILDFLAG(IS_LINUX)
++  if (UseOwnedMSRTTTarget()) {
++    // chromium-frame (patch 0032): reallocate and revalidate the owned target
++    // (and reattach the new depth/stencil buffer) at the next frame.
++    msrtt_texture_size_ = gfx::Size();
++  }
++#endif
++
+   // Free all mailboxes, because they are now of the wrong size. Only the
+   // first call in this loop has any effect.
+   recycled_color_buffer_queue_.clear();
+@@ -587,6 +669,234 @@ bool XRWebGLDrawingBuffer::WantExplicitResolve() const {
+   return anti_aliasing_mode_ == kMSAAExplicitResolve;
+ }
+ 
++#if BUILDFLAG(IS_LINUX)
++// chromium-frame (patch 0032): with implicit resolve
++// (GL_EXT_multisampled_render_to_texture) on Linux, the page does not draw
++// into the shared buffer's texture itself. That texture wraps a VkImage
++// Chromium created (OpenXR intermediate, no
++// VK_IMAGE_CREATE_MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_BIT_EXT), and ANGLE
++// moves a texture it does not own onto a private copy as soon as it is bound
++// for MSRTT, so the shared buffer was never written (black headset). Instead
++// the page draws into a texture this context owns (ANGLE creates it with the
++// flag: one multisampled-render-to-single-sampled pass), and
++// DoneWithSharedBuffer() copies the single-sampled result into the shared
++// buffer. Never true when the extension is unavailable or disabled
++// (anti_aliasing_mode_ is then kMSAAExplicitResolve or kNone): then this
++// predicate is the only new code that runs, and no GL call changes.
++bool XRWebGLDrawingBuffer::UseOwnedMSRTTTarget() const {
++  return anti_aliasing_mode_ == kMSAAImplicitResolve;
++}
++
++// chromium-frame (patch 0032): (re)creates |msrtt_texture_| at |size_| and
++// the two private framebuffers around it, and checks both for completeness
++// (a synchronous query, so only here: on first use and after Resize(), not
++// per frame). On failure everything is deleted and false is returned; only
++// success is remembered. Restores the client's texture and framebuffer
++// bindings.
++bool XRWebGLDrawingBuffer::EnsureMSRTTTarget() {
++  if (msrtt_texture_ && msrtt_texture_size_ == size_) {
++    return true;
++  }
++  gpu::gles2::GLES2Interface* gl = drawing_buffer_->ContextGL();
++  DeleteMSRTTTarget();
++  if (!resolved_framebuffer_) {
++    gl->GenFramebuffers(1, &resolved_framebuffer_);
++  }
++
++  gl->GenTextures(1, &msrtt_texture_);
++  gl->BindTexture(GL_TEXTURE_2D, msrtt_texture_);
++  gl->TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
++  gl->TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
++  gl->TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
++  gl->TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
++  if (drawing_buffer_->IsWebGL2()) {
++    // Immutable storage, no pixel unpack state involved.
++    gl->TexStorage2DEXT(GL_TEXTURE_2D, 1, alpha_ ? GL_RGBA8_OES : GL_RGB8_OES,
++                        size_.width(), size_.height());
++  } else {
++    // WebGL 1 has no pixel unpack buffers; a null upload allocates only.
++    const GLenum format = alpha_ ? GL_RGBA : GL_RGB;
++    gl->TexImage2D(GL_TEXTURE_2D, 0, format, size_.width(), size_.height(), 0,
++                   format, GL_UNSIGNED_BYTE, nullptr);
++  }
++  DrawingBuffer::Client* client = drawing_buffer_->client();
++  if (client) {
++    client->DrawingBufferClientRestoreTexture2DBinding();
++  }
++
++  // Copy source: the texture single-sampled.
++  gl->GenFramebuffers(1, &msrtt_read_framebuffer_);
++  gl->BindFramebuffer(GL_FRAMEBUFFER, msrtt_read_framebuffer_);
++  gl->FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
++                           msrtt_texture_, 0);
++  bool complete =
++      gl->CheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
++
++  // Frame-start clear: the same attachments as |framebuffer_| during a frame,
++  // with this framebuffer's own (default) draw buffer, COLOR_ATTACHMENT0.
++  gl->GenFramebuffers(1, &msrtt_clear_framebuffer_);
++  gl->BindFramebuffer(GL_FRAMEBUFFER, msrtt_clear_framebuffer_);
++  gl->FramebufferTexture2DMultisampleEXT(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
++                                         GL_TEXTURE_2D, msrtt_texture_, 0,
++                                         sample_count_);
++  if (depth_stencil_buffer_) {
++    gl->FramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT,
++                                GL_RENDERBUFFER, depth_stencil_buffer_);
++  }
++  complete = complete && gl->CheckFramebufferStatus(GL_FRAMEBUFFER) ==
++                             GL_FRAMEBUFFER_COMPLETE;
++  if (client) {
++    client->DrawingBufferClientRestoreFramebufferBinding();
++  }
++
++  if (!complete) {
++    DeleteMSRTTTarget();
++    return false;
++  }
++  msrtt_texture_size_ = size_;
++  return true;
++}
++
++// chromium-frame (patch 0032): the owned target could not be allocated or is
++// incomplete. Use the explicit resolve (a multisampled renderbuffer and a
++// blit, as with the extension disabled) for the rest of this layer's life, or
++// no antialiasing where the context cannot blit; Resize() reallocates the
++// buffers for the new mode and binds them as that mode expects.
++void XRWebGLDrawingBuffer::FallBackFromOwnedMSRTTTarget() {
++  gpu::gles2::GLES2Interface* gl = drawing_buffer_->ContextGL();
++  DeleteMSRTTTarget();
++  std::unique_ptr<Extensions3DUtil> extensions_util =
++      Extensions3DUtil::Create(gl);
++  const bool can_blit_resolve =
++      extensions_util->IsValid() &&
++      extensions_util->IsExtensionEnabled(
++          "GL_CHROMIUM_framebuffer_multisample");
++  LOG(ERROR) << "XRWebGLDrawingBuffer: multisampled-render-to-texture target "
++                "unusable at "
++             << size_.ToString() << ", using "
++             << (can_blit_resolve ? "explicit resolve" : "no antialiasing");
++  anti_aliasing_mode_ = can_blit_resolve ? kMSAAExplicitResolve : kNone;
++  const gfx::Size size = size_;
++  size_ = gfx::Size();
++  Resize(size);
++}
++
++// chromium-frame (patch 0032): the frame-start clear, through
++// |msrtt_clear_framebuffer_| rather than |framebuffer_|: the page may have
++// left drawBuffers([NONE]) on the opaque framebuffer, which would make a
++// colour clear there clear nothing, and the owned texture still holds the
++// previous frame. ANGLE restages a clear issued outside a render pass onto
++// the images, so the page's pass on |framebuffer_| still starts with a
++// load-op clear. Leaves |msrtt_clear_framebuffer_| bound; the caller restores
++// the framebuffer binding.
++void XRWebGLDrawingBuffer::ClearMSRTTTarget() {
++  ScopedPixelLocalStorageInterrupt scoped_pls_interrupt(
++      drawing_buffer_->client());
++  gpu::gles2::GLES2Interface* gl = drawing_buffer_->ContextGL();
++  gl->BindFramebuffer(GL_FRAMEBUFFER, msrtt_clear_framebuffer_);
++
++  GLbitfield clear_bits = GL_COLOR_BUFFER_BIT;
++  gl->ColorMask(true, true, true, true);
++  gl->ClearColor(0.0f, 0.0f, 0.0f, 0.0f);
++  if (depth_) {
++    clear_bits |= GL_DEPTH_BUFFER_BIT;
++    gl->DepthMask(true);
++    gl->ClearDepthf(1.0f);
++  }
++  if (stencil_) {
++    clear_bits |= GL_STENCIL_BUFFER_BIT;
++    // All bits (upstream's clear passes |true|, i.e. bit 0 only).
++    gl->StencilMaskSeparate(GL_FRONT, 0xFFFFFFFFu);
++    gl->ClearStencil(0);
++  }
++  gl->Disable(GL_SCISSOR_TEST);
++  if (drawing_buffer_->IsWebGL2()) {
++    gl->Disable(GL_RASTERIZER_DISCARD);
++  }
++
++  gl->Clear(clear_bits);
++
++  DrawingBuffer::Client* client = drawing_buffer_->client();
++  if (!client) {
++    return;
++  }
++  client->DrawingBufferClientRestoreScissorTest();
++  client->DrawingBufferClientRestoreRasterizerDiscard();
++  client->DrawingBufferClientRestoreMaskAndClearValues();
++}
++
++// chromium-frame (patch 0032): copies the frame from |msrtt_texture_|
++// (single-sampled after the implicit resolve) into the shared buffer. On
++// WebGL 2 (an ES 3 context) a 1:1 BlitFramebuffer, which ANGLE turns into
++// vkCmdBlitImage (a transfer that also swaps RGBA -> BGRA) and which ES 3
++// allows between any normalized single-sampled formats. On WebGL 1 (ES 2)
++// the blit entry point is glBlitFramebufferANGLE, which requires equivalent
++// formats and rejects RGB8 -> BGRA8 (alpha:false); CopySubTextureCHROMIUM
++// accepts both and draws. Alpha is copied as is (1 for an alpha:false page's
++// RGB texture). If the shared buffer's size differs from the page's (normally
++// 0022 keeps them equal), it is cleared first, so no pixel keeps an earlier
++// frame.
++void XRWebGLDrawingBuffer::CopyMSRTTTextureToSharedBuffer() {
++  gpu::gles2::GLES2Interface* gl = drawing_buffer_->ContextGL();
++  DrawingBuffer::Client* client = drawing_buffer_->client();
++  const gfx::Size shared_size = buffer_shared_image_->size();
++  const int width = std::min(size_.width(), shared_size.width());
++  const int height = std::min(size_.height(), shared_size.height());
++  if (shared_size != size_) {
++    DLOG(WARNING) << __func__ << ": shared buffer " << shared_size.ToString()
++                  << " for a " << size_.ToString() << " layer";
++    gl->BindFramebuffer(GL_FRAMEBUFFER, resolved_framebuffer_);
++    gl->ColorMask(true, true, true, true);
++    gl->ClearColor(0.0f, 0.0f, 0.0f, 0.0f);
++    gl->Disable(GL_SCISSOR_TEST);
++    if (drawing_buffer_->IsWebGL2()) {
++      gl->Disable(GL_RASTERIZER_DISCARD);
++    }
++    gl->Clear(GL_COLOR_BUFFER_BIT);
++    if (client) {
++      client->DrawingBufferClientRestoreRasterizerDiscard();
++      client->DrawingBufferClientRestoreMaskAndClearValues();
++      client->DrawingBufferClientRestoreScissorTest();
++    }
++  }
++  if (drawing_buffer_->IsWebGL2()) {
++    gl->BindFramebuffer(GL_READ_FRAMEBUFFER_ANGLE, msrtt_read_framebuffer_);
++    gl->BindFramebuffer(GL_DRAW_FRAMEBUFFER_ANGLE, resolved_framebuffer_);
++    gl->Disable(GL_SCISSOR_TEST);
++    gl->BlitFramebufferCHROMIUM(0, 0, width, height, 0, 0, width, height,
++                                GL_COLOR_BUFFER_BIT, GL_NEAREST);
++    if (client) {
++      client->DrawingBufferClientRestoreScissorTest();
++    }
++  } else {
++    gl->CopySubTextureCHROMIUM(
++        msrtt_texture_, 0, GL_TEXTURE_2D,
++        shared_buffer_scoped_access_->texture_id(), 0, 0, 0, 0, 0, width,
++        height, GL_FALSE, GL_FALSE, GL_FALSE);
++  }
++}
++
++// chromium-frame (patch 0032): deletes the owned texture and its two private
++// framebuffers (not |resolved_framebuffer_|, which the explicit resolve also
++// uses).
++void XRWebGLDrawingBuffer::DeleteMSRTTTarget() {
++  gpu::gles2::GLES2Interface* gl = drawing_buffer_->ContextGL();
++  if (msrtt_clear_framebuffer_) {
++    gl->DeleteFramebuffers(1, &msrtt_clear_framebuffer_);
++    msrtt_clear_framebuffer_ = 0;
++  }
++  if (msrtt_read_framebuffer_) {
++    gl->DeleteFramebuffers(1, &msrtt_read_framebuffer_);
++    msrtt_read_framebuffer_ = 0;
++  }
++  if (msrtt_texture_) {
++    gl->DeleteTextures(1, &msrtt_texture_);
++    msrtt_texture_ = 0;
++  }
++  msrtt_texture_size_ = gfx::Size();
++}
++#endif  // BUILDFLAG(IS_LINUX)
++
+ void XRWebGLDrawingBuffer::BindAndResolveDestinationFramebuffer() {
+   // Ensure that the mode-appropriate destination framebuffer's color
+   // attachment contains the drawn content after any antialiasing steps needed.
+diff --git a/third_party/blink/renderer/platform/graphics/gpu/xr_webgl_drawing_buffer.h b/third_party/blink/renderer/platform/graphics/gpu/xr_webgl_drawing_buffer.h
+index 6c9c4bd..7f83116 100644
+--- a/third_party/blink/renderer/platform/graphics/gpu/xr_webgl_drawing_buffer.h
++++ b/third_party/blink/renderer/platform/graphics/gpu/xr_webgl_drawing_buffer.h
+@@ -7,6 +7,7 @@
+ 
+ #include "base/containers/flat_set.h"
+ #include "base/threading/platform_thread.h"
++#include "build/build_config.h"
+ #include "cc/layers/texture_layer_client.h"
+ #include "gpu/command_buffer/client/client_shared_image.h"
+ #include "gpu/command_buffer/client/gles2_interface.h"
+@@ -119,6 +120,16 @@ class PLATFORM_EXPORT XRWebGLDrawingBuffer
+   scoped_refptr<ColorBuffer> CreateOrRecycleColorBuffer();
+ 
+   bool WantExplicitResolve() const;
++#if BUILDFLAG(IS_LINUX)
++  // chromium-frame (patch 0032): implicit resolve into a texture this context
++  // owns, copied into the shared buffer; see the .cc.
++  bool UseOwnedMSRTTTarget() const;
++  bool EnsureMSRTTTarget();
++  void FallBackFromOwnedMSRTTTarget();
++  void ClearMSRTTTarget();
++  void CopyMSRTTTextureToSharedBuffer();
++  void DeleteMSRTTTarget();
++#endif
+   void BindAndResolveDestinationFramebuffer();
+   void SwapColorBuffers();
+ 
+@@ -139,6 +150,20 @@ class PLATFORM_EXPORT XRWebGLDrawingBuffer
+   // page's (alpha) format; the explicit resolve goes into
+   // |back_color_buffer_| and is copied into the shared buffer.
+   bool resolve_via_back_buffer_ = false;
++#if BUILDFLAG(IS_LINUX)
++  // chromium-frame (patch 0032), UseOwnedMSRTTTarget() mode only:
++  // |msrtt_texture_| is the page's colour target (attached
++  // multisampled-render-to-texture to |framebuffer_| during a frame),
++  // |msrtt_read_framebuffer_| holds it single-sampled as the copy source, and
++  // |msrtt_clear_framebuffer_| holds it multisampled with
++  // |depth_stencil_buffer_| for the frame-start clear. Deleted in
++  // BeginDestruction(). An empty |msrtt_texture_size_| means "not allocated
++  // or not validated for the current size".
++  GLuint msrtt_texture_ = 0;
++  gfx::Size msrtt_texture_size_;
++  GLuint msrtt_read_framebuffer_ = 0;
++  GLuint msrtt_clear_framebuffer_ = 0;
++#endif
+   scoped_refptr<ColorBuffer> back_color_buffer_;
+   scoped_refptr<ColorBuffer> front_color_buffer_;
+   GLuint depth_stencil_buffer_ = 0;

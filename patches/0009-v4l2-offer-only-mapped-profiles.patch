@@ -1,0 +1,35 @@
+chromium-frame 0009: V4L2: offer only profiles the decoder can initialize
+
+What: GetSupportedV4L2DecoderConfigs() skips a profile from the driver's
+profile menu unless kVideoCodecProfileToV4L2CodecPixFmt has an entry for it.
+Why: V4L2ProfileToVideoCodecProfile() maps H.264 Extended, HEVC Main Still
+Picture and AV1 High/Professional, so they were advertised; the reverse map
+has only H.264 Baseline/Main/High, HEVC Main/Main 10, VP8, VP9 profile 0/2
+and AV1 Main, and V4L2StatefulVideoDecoder::Initialize() (and the stateless
+V4L2VideoDecoder) call VideoCodecProfileToV4L2PixFmt(), which CHECKs. A
+stream in such a profile was accepted and then took the GPU process down.
+Such streams now go to the software decoders.
+Origin: new for chromium-frame. Ported to
+159.0.8154.58 on top of 0006-0008.
+
+diff --git a/media/gpu/v4l2/v4l2_utils.cc b/media/gpu/v4l2/v4l2_utils.cc
+index 5b83067..aaed172 100644
+--- a/media/gpu/v4l2/v4l2_utils.cc
++++ b/media/gpu/v4l2/v4l2_utils.cc
+@@ -653,6 +653,16 @@ std::optional<SupportedVideoDecoderConfigs> GetSupportedV4L2DecoderConfigs() {
+           &min_coded_size, &max_coded_size);
+ 
+       for (const auto& profile : media_codec_profiles) {
++        // Only offer profiles that Initialize() can map back to a V4L2 codec:
++        // VideoCodecProfileToV4L2PixFmt() CHECKs on the others (e.g. H.264
++        // Extended, HEVC Main Still Picture, AV1 High/Professional, which a
++        // driver's profile menu may list). Without this, such a stream would
++        // be accepted and then crash the GPU process.
++        if (!kVideoCodecProfileToV4L2CodecPixFmt.contains(profile)) {
++          VLOGF(2) << "Not offering " << GetProfileName(profile)
++                   << ": no V4L2 codec mapping";
++          continue;
++        }
+         supported_media_configs.emplace_back(SupportedVideoDecoderConfig(
+             profile, profile, min_coded_size, max_coded_size,
+ #if BUILDFLAG(USE_CHROMEOS_PROTECTED_MEDIA)

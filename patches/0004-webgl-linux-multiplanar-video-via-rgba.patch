@@ -1,0 +1,45 @@
+chromium-frame 0004: WebGL: hardware-decoded multi-planar video goes through RGBA
+
+What: on Linux, texImage2D() of a video frame whose SharedImage is
+multi-planar (NV12 from the V4L2 decoder) skips the direct
+CopySharedImageDirectlyToGLTexture() path and takes the existing
+intermediate-RGBA-SharedImage path (CopyVideoFrameTexturesToGLTexture-
+ViaIntermediateSI), the same conversion a 2D canvas upload does.
+Why: with ANGLE on Vulkan (the launcher's configuration) WebGL's context
+cannot import the decoder's NV12 DMA-BUF SharedImage ("invalid mailbox
+name"); the WebGL texture stayed black while <video> played.
+Cost: one GPU NV12->RGBA copy per uploaded frame (NOTES.md section 4.1); a
+zero-copy import is a later optimisation, not part of tier 1.
+Origin: yellkell/frameplayer docs/webxr/patches/0014 (WebGL hunk). Ported
+to 159.0.8154.58: same function, same structure; hunk applies as written.
+
+diff --git a/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.cc b/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.cc
+index 44aa417..8e74397 100644
+--- a/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.cc
++++ b/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.cc
+@@ -6818,10 +6818,21 @@ void WebGLRenderingContextBase::TexImageHelperMediaVideoFrame(
+       auto* gl = ContextGL();
+       const auto shared_image = media_video_frame->shared_image();
+       SkAlphaType dst_alpha_type = params.GetDestinationAlphaType();
+-      if (gl->CanCopySharedImageDirectlyToGLTexture(
+-              media::IsOpaque(media_video_frame->format()), shared_image.get(),
+-              params.target, adjusted_internalformat, params.type, params.level,
+-              dst_alpha_type)) {
++      bool copy_directly = gl->CanCopySharedImageDirectlyToGLTexture(
++          media::IsOpaque(media_video_frame->format()), shared_image.get(),
++          params.target, adjusted_internalformat, params.type, params.level,
++          dst_alpha_type);
++#if BUILDFLAG(IS_LINUX)
++      // A hardware decoder's multi-planar frame (an NV12 DMA-BUF from V4L2 on
++      // the Steam Frame) can't be imported into WebGL's context with ANGLE on
++      // Vulkan ("invalid mailbox name"; the texture stayed black while the
++      // <video> itself played). Convert it to RGBA on the raster side first,
++      // as a canvas upload does (the intermediate SharedImage path below).
++      if (!shared_image->format().is_single_plane()) {
++        copy_directly = false;
++      }
++#endif  // BUILDFLAG(IS_LINUX)
++      if (copy_directly) {
+         gl->BindTexture(params.target, texture->Object());
+         gl->TexImage2D(params.target, params.level, adjusted_internalformat,
+                        media_video_frame->visible_rect().width(),

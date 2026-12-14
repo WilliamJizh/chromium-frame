@@ -1,0 +1,283 @@
+chromium-frame 0015: Ozone/X11: import P010 dmabufs without GBM
+
+What: SurfaceFactoryOzone gets CanImportNativePixmapForFormat() (default:
+CanCreateNativePixmapForFormat(), so other platforms and formats are
+unchanged). OzoneImageBackingFactory::IsSupported() asks it instead of the
+allocation question when the client supplies the buffer (gmb_type
+NATIVE_PIXMAP). X11 answers yes for P010 even when its GBM device refuses
+P010, and X11SurfaceFactory::CreateNativePixmapFromHandle() then wraps the
+handle in a NativePixmapDmaBuf directly instead of the gbm_bo_import() round
+trip, after checking what no driver checks now: modifier LINEAR, plane 0 at
+offset 0, every plane big enough for the size at its stride and inside one
+memory object (gfx::CanFitImageForSizeAndFormat), and each plane's
+offset + size inside its dmabuf (lseek SEEK_END). SharedImageStub refuses
+P010 native pixmaps on that GBM-free path from every IPC client except the
+browser and the out-of-process video decoder, so a renderer can't reach the
+branch (the in-GPU-process decoder creates its SharedImages through
+SharedImageInterfaceInProcessBase, not the stub). VulkanImplementationX11
+creates P010 images with SAMPLED|TRANSFER_SRC usage only: Turnip refuses the
+generic COLOR_ATTACHMENT|SAMPLED|TRANSFER_SRC|TRANSFER_DST set for P010
+(tools/test-xr/tools/vk_p010_usage.py).
+Why: with 0014 the decoder emits P010 frames; MailboxVideoFrameConverter
+turns each into a SharedImage from the frame's dmabuf. On X11 both the
+factory check (GBMSupportX11::CanCreateBufferForFormat) and the import
+(GBMSupportX11::CreateBufferFromHandle, "gbm format not supported") ask
+Mesa's GBM, which on the Steam Frame supports NV12 but not P010
+(tools/test-xr/tools/gbm_formats.py). No other factory
+takes a NATIVE_PIXMAP handle, so every 10-bit frame would fail with "Failed
+to create shared image". Nothing downstream needs the GBM bo: Skia imports
+the fds into Vulkan (VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16 with
+a YCbCr conversion, DRM modifier LINEAR, as for NV12; Turnip supports it), and
+the EGL binding (NativePixmapEGLBinding, P010 maps to DRM_FORMAT_P010) reads
+the same fds if anything ever asks for GL access.
+Origin: new for chromium-frame. Applies on top of 0005 (same files).
+Revised so that renderer-supplied handles cannot reach the unchecked branch,
+and with the P010 image usage checked on the device.
+
+diff --git a/gpu/command_buffer/service/shared_image/ozone_image_backing_factory.cc b/gpu/command_buffer/service/shared_image/ozone_image_backing_factory.cc
+index 41da691..c27f78e 100644
+--- a/gpu/command_buffer/service/shared_image/ozone_image_backing_factory.cc
++++ b/gpu/command_buffer/service/shared_image/ozone_image_backing_factory.cc
+@@ -304,7 +304,13 @@ bool OzoneImageBackingFactory::IsSupported(
+     return false;
+   }
+   auto* factory = ui::OzonePlatform::GetInstance()->GetSurfaceFactoryOzone();
+-  if (!factory->CanCreateNativePixmapForFormat(format)) {
++  // chromium-frame 0015: a client buffer (gmb_type NATIVE_PIXMAP, e.g. V4L2
++  // decoder output) is imported, not allocated; ask about import. The two
++  // answers differ only where a platform overrides the import question (X11:
++  // P010, which Mesa GBM can't allocate but Vulkan can sample).
++  if (gmb_type == gfx::NATIVE_PIXMAP
++          ? !factory->CanImportNativePixmapForFormat(format)
++          : !factory->CanCreateNativePixmapForFormat(format)) {
+     return false;
+   }
+   // For an allocation (no client buffer), CreateSharedImageInternal() asks
+diff --git a/gpu/ipc/service/shared_image_stub.cc b/gpu/ipc/service/shared_image_stub.cc
+index abb260f..6473e0e 100644
+--- a/gpu/ipc/service/shared_image_stub.cc
++++ b/gpu/ipc/service/shared_image_stub.cc
+@@ -32,6 +32,11 @@
+ #include "ui/gfx/native_pixmap_handle.h"
+ #include "ui/gl/gl_context.h"
+ 
++#if BUILDFLAG(IS_LINUX) && BUILDFLAG(IS_OZONE)
++#include "ui/ozone/public/ozone_platform.h"
++#include "ui/ozone/public/surface_factory_ozone.h"
++#endif
++
+ #if BUILDFLAG(IS_WIN)
+ #include "ui/gfx/win/d3d_shared_fence.h"
+ #endif
+@@ -779,6 +784,27 @@ bool SharedImageStub::ValidateGpuMemoryBufferHandleWithMetadata(
+ 
+ #endif  // BUILDFLAG(IS_OZONE)
+ 
++#if BUILDFLAG(IS_LINUX) && BUILDFLAG(IS_OZONE)
++  // chromium-frame 0015: where GBM can't take P010 (Steam Frame, X11) the
++  // Ozone factory imports P010 dmabufs without a driver validating them. Only
++  // the GPU process's own decoder (in process, never through this stub), the
++  // browser and the out-of-process video decoder may hand such buffers in; a
++  // renderer or another client gets the pre-0015 behaviour (no import).
++  if (buffer_handle.type == gfx::NATIVE_PIXMAP &&
++      metadata.format == viz::MultiPlaneFormat::kP010 &&
++      channel_->client_type() != viz::mojom::GpuClientType::kBrowser &&
++      channel_->client_type() != viz::mojom::GpuClientType::kOOPVD) {
++    ui::SurfaceFactoryOzone* factory =
++        ui::OzonePlatform::GetInstance()->GetSurfaceFactoryOzone();
++    if (!factory || (!factory->CanCreateNativePixmapForFormat(metadata.format) &&
++                     factory->CanImportNativePixmapForFormat(metadata.format))) {
++      LOG(ERROR) << "SharedImageStub: P010 native pixmap from an untrusted "
++                    "client refused (no GBM support for P010)";
++      return false;
++    }
++  }
++#endif  // BUILDFLAG(IS_LINUX) && BUILDFLAG(IS_OZONE)
++
+   // TODO(crbug.com/565252393): Add validation
+   return true;
+ }
+diff --git a/ui/ozone/platform/x11/vulkan_implementation_x11.cc b/ui/ozone/platform/x11/vulkan_implementation_x11.cc
+index 55a3014..32545dd 100644
+--- a/ui/ozone/platform/x11/vulkan_implementation_x11.cc
++++ b/ui/ozone/platform/x11/vulkan_implementation_x11.cc
+@@ -146,15 +146,28 @@ VulkanImplementationX11::CreateImageFromGpuMemoryHandle(
+     gfx::Size size,
+     VkFormat vk_format,
+     const gfx::ColorSpace& color_space) {
+-  constexpr auto kUsage =
++  constexpr VkImageUsageFlags kUsage =
+       VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+       VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
++  // chromium-frame 0015: P010 images are the decoder's frames, only read
++  // (sampled through a YCbCr conversion, or copied from). Turnip (Steam
++  // Frame, Mesa 27) refuses a DMA-BUF P010 image with COLOR_ATTACHMENT usage
++  // (vkGetPhysicalDeviceImageFormatProperties2: VK_ERROR_FORMAT_NOT_SUPPORTED;
++  // SAMPLED|TRANSFER_SRC|TRANSFER_DST is supported for modifier LINEAR,
++  // see tools/test-xr/tools/vk_p010_usage.py), so ask only for what reading
++  // needs.
++  constexpr VkImageUsageFlags kReadOnlyUsage =
++      VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
++  const VkImageUsageFlags usage =
++      vk_format == VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16
++          ? kReadOnlyUsage
++          : kUsage;
+   auto tiling = gmb_handle.native_pixmap_handle().modifier ==
+                         gfx::NativePixmapHandle::kNoModifier
+                     ? VK_IMAGE_TILING_OPTIMAL
+                     : VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
+   return gpu::VulkanImage::CreateFromGpuMemoryBufferHandle(
+-      device_queue, std::move(gmb_handle), size, vk_format, kUsage, /*flags=*/0,
++      device_queue, std::move(gmb_handle), size, vk_format, usage, /*flags=*/0,
+       tiling, VK_QUEUE_FAMILY_EXTERNAL);
+ }
+ 
+diff --git a/ui/ozone/platform/x11/x11_surface_factory.cc b/ui/ozone/platform/x11/x11_surface_factory.cc
+index 9ed8000..d577852 100644
+--- a/ui/ozone/platform/x11/x11_surface_factory.cc
++++ b/ui/ozone/platform/x11/x11_surface_factory.cc
+@@ -4,8 +4,12 @@
+ 
+ #include "ui/ozone/platform/x11/x11_surface_factory.h"
+ 
++#include <unistd.h>
++
+ #include <memory>
+ 
++#include "base/logging.h"
++#include "base/numerics/checked_math.h"
+ #include "base/supports_user_data.h"
+ #include "components/viz/common/resources/shared_image_format_utils.h"
+ #include "gpu/vulkan/buildflags.h"
+@@ -13,6 +17,7 @@
+ #include "ui/gfx/linux/gbm_buffer.h"
+ #include "ui/gfx/linux/gbm_support_x11.h"
+ #include "ui/gfx/linux/native_pixmap_dmabuf.h"
++#include "ui/gfx/native_pixmap_handle.h"
+ #include "ui/gl/gl_bindings.h"
+ #include "ui/gl/gl_surface_egl.h"
+ #include "ui/gl/gl_surface_egl_x11_gles2.h"
+@@ -268,12 +273,79 @@ bool X11SurfaceFactory::CanCreateNativePixmapForFormatAndUsage(
+   return ui::GBMSupportX11::GetInstance()->IsConfigSupported(format, usage);
+ }
+ 
++namespace {
++
++// chromium-frame 0015: formats imported as plain dmabufs when the GBM device
++// refuses them. Mesa's GBM on the Steam Frame (freedreno) lists NV12 but not
++// P010 (see the notes' P010 section), yet the GPU process only needs the
++// dmabuf: Skia imports it into Vulkan (Turnip samples P010 with a YCbCr
++// conversion) and EGL imports it from the fds. GBM is used here only to
++// validate and re-export the handle.
++bool ImportWithoutGbm(viz::SharedImageFormat format) {
++  return format == viz::MultiPlaneFormat::kP010 &&
++         !ui::GBMSupportX11::GetInstance()->CanCreateBufferForFormat(format);
++}
++
++// chromium-frame 0015: what the GBM-free import accepts. Without GBM no
++// driver validates the handle, so check it here, and accept only the layout
++// the V4L2 decoder produces: LINEAR, plane 0 at offset 0, every plane big
++// enough for |size| at its stride and inside the single memory object the
++// planes describe (CanFitImageForSizeAndFormat), and each plane's
++// offset + size inside the dmabuf its fd refers to (checked against the real
++// buffer size). SharedImageStub additionally refuses such handles from
++// renderers and other untrusted GPU clients.
++bool IsImportableLinearLayout(const gfx::Size& size,
++                              viz::SharedImageFormat format,
++                              const gfx::NativePixmapHandle& handle) {
++  constexpr uint64_t kLinearModifier = 0;  // DRM_FORMAT_MOD_LINEAR
++  if (size.IsEmpty() || handle.modifier != kLinearModifier ||
++      handle.planes.empty() || handle.planes[0].offset != 0 ||
++      !gfx::CanFitImageForSizeAndFormat(handle, size, format,
++                                        /*assume_single_memory_object=*/true)) {
++    return false;
++  }
++  for (const gfx::NativePixmapPlane& plane : handle.planes) {
++    if (!plane.fd.is_valid()) {
++      return false;
++    }
++    // dma-buf reports its size through SEEK_END.
++    const off_t buffer_size = lseek(plane.fd.get(), 0, SEEK_END);
++    lseek(plane.fd.get(), 0, SEEK_SET);
++    base::CheckedNumeric<uint64_t> end = plane.offset;
++    end += plane.size;
++    if (buffer_size <= 0 || !end.IsValid() ||
++        end.ValueOrDie() > static_cast<uint64_t>(buffer_size)) {
++      return false;
++    }
++  }
++  return true;
++}
++
++}  // namespace
++
++bool X11SurfaceFactory::CanImportNativePixmapForFormat(
++    viz::SharedImageFormat format) {
++  return CanCreateNativePixmapForFormat(format) || ImportWithoutGbm(format);
++}
++
+ scoped_refptr<gfx::NativePixmap>
+ X11SurfaceFactory::CreateNativePixmapFromHandle(
+     gfx::AcceleratedWidget widget,
+     gfx::Size size,
+     viz::SharedImageFormat format,
+     gfx::NativePixmapHandle handle) {
++  if (ImportWithoutGbm(format)) {
++    if (!IsImportableLinearLayout(size, format, handle)) {
++      LOG(ERROR) << "Refusing to import " << format.ToString() << " "
++                 << size.ToString() << " without GBM: not a linear layout "
++                 << "that fits its buffer (" << handle.planes.size()
++                 << " planes, modifier 0x" << std::hex << handle.modifier
++                 << ")";
++      return nullptr;
++    }
++    return base::MakeRefCounted<gfx::NativePixmapDmaBuf>(size, format,
++                                                         std::move(handle));
++  }
+   scoped_refptr<gfx::NativePixmapDmaBuf> pixmap;
+   auto buffer = ui::GBMSupportX11::GetInstance()->CreateBufferFromHandle(
+       size, format, std::move(handle));
+diff --git a/ui/ozone/platform/x11/x11_surface_factory.h b/ui/ozone/platform/x11/x11_surface_factory.h
+index 0807d35..ee748fb 100644
+--- a/ui/ozone/platform/x11/x11_surface_factory.h
++++ b/ui/ozone/platform/x11/x11_surface_factory.h
+@@ -47,6 +47,7 @@ class X11SurfaceFactory : public SurfaceFactoryOzone {
+   bool CanCreateNativePixmapForFormat(viz::SharedImageFormat format) override;
+   bool CanCreateNativePixmapForFormatAndUsage(viz::SharedImageFormat format,
+                                               gfx::BufferUsage usage) override;
++  bool CanImportNativePixmapForFormat(viz::SharedImageFormat format) override;
+   scoped_refptr<gfx::NativePixmap> CreateNativePixmapFromHandle(
+       gfx::AcceleratedWidget widget,
+       gfx::Size size,
+diff --git a/ui/ozone/public/surface_factory_ozone.cc b/ui/ozone/public/surface_factory_ozone.cc
+index 3c2852a..d2fdbdc 100644
+--- a/ui/ozone/public/surface_factory_ozone.cc
++++ b/ui/ozone/public/surface_factory_ozone.cc
+@@ -94,6 +94,11 @@ bool SurfaceFactoryOzone::CanCreateNativePixmapForFormatAndUsage(
+   return CanCreateNativePixmapForFormat(format);
+ }
+ 
++bool SurfaceFactoryOzone::CanImportNativePixmapForFormat(
++    viz::SharedImageFormat format) {
++  return CanCreateNativePixmapForFormat(format);
++}
++
+ bool SurfaceFactoryOzone::CanCreateNativePixmapForFormat(
+     viz::SharedImageFormat format) {
+   // It's up to specific implementations of this method to report an inability
+diff --git a/ui/ozone/public/surface_factory_ozone.h b/ui/ozone/public/surface_factory_ozone.h
+index 2902b10..1b72b40 100644
+--- a/ui/ozone/public/surface_factory_ozone.h
++++ b/ui/ozone/public/surface_factory_ozone.h
+@@ -160,6 +160,11 @@ class COMPONENT_EXPORT(OZONE_BASE) SurfaceFactoryOzone {
+       viz::SharedImageFormat format,
+       gfx::BufferUsage usage);
+ 
++  // Whether CreateNativePixmapFromHandle() can import a client buffer of
++  // |format|. Defaults to CanCreateNativePixmapForFormat(); X11 also imports
++  // P010 without its GBM device (chromium-frame 0015).
++  virtual bool CanImportNativePixmapForFormat(viz::SharedImageFormat format);
++
+   // Create a single native buffer from an existing handle. Takes ownership of
+   // |handle| and can be called on any thread.
+   virtual scoped_refptr<gfx::NativePixmap> CreateNativePixmapFromHandle(

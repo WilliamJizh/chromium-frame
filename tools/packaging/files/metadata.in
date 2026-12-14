@@ -1,0 +1,19 @@
+[Application]
+name=@APP_ID@
+runtime=org.freedesktop.Platform/aarch64/@RUNTIME_BRANCH@
+# Informational (no Sdk needed); without it flatpak 1.16 `flatpak info` aborts
+# after printing (it reads the key with its own GError and ignores the failure).
+sdk=org.freedesktop.Sdk/aarch64/@RUNTIME_BRANCH@
+command=chromium-frame
+required-flatpak=1.8.2
+
+[Context]
+shared=network;ipc;
+sockets=x11;pulseaudio;
+devices=all;shm;
+filesystems=xdg-config/openxr:ro;xdg-config/openvr:ro;xdg-config/openvr/logs;xdg-data/Steam/logs;/opt/steamvr:ro;host-os:ro;xdg-download;
+
+[Session Bus Policy]
+org.freedesktop.Notifications=talk
+org.freedesktop.ScreenSaver=talk
+org.mpris.MediaPlayer2.chromium.*=own

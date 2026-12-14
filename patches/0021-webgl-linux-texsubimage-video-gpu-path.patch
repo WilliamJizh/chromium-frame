@@ -1,0 +1,544 @@
+chromium-frame 0021: WebGL: texSubImage2D(video) takes the GPU path for GPU frames on Linux
+
+What: on Linux, TexImageHelperMediaVideoFrame() lets kTexSubImage2D use the
+GPU upload path (accelerated snapshot + CopySubTextureCHROMIUM) when
+(a) the frame's SharedImage is not shared memory, i.e. HasSharedImage() and
+not a shared-memory MappableSI (VideoFrame::HasMappableSharedImage() &&
+!HasNativeMappableSharedImage()), and (b) the call's format/type pair is
+known to be valid for the destination level. texImage2D is
+unchanged, and so are shared-memory frames, the case crbug.com/1181562
+limited the GPU path for.
+(b): the GPU copy does not check the call's format/type against the level;
+the ordinary path does (GL_INVALID_OPERATION on a mismatch). Blink kept no
+per-level format, so WebGLTexture now records one per 2D / cube-face level.
+A record describes only a definition that was issued to GL after every
+Blink-side check passed:
+- texImage2D, all overloads: ValidateTexFunc() drops the level's record at
+  the start of every attempt; the new internalformat/format/type pair is
+  recorded (RecordTexImage2DLevelSpec) right after the GL call that defines
+  the level is issued: TexImageBase(), the WebGL2 PBO overload, and the
+  video paths that define the level themselves (Y16, CPU YUV, direct copy,
+  intermediate SharedImage). A call that ends after validation (a rejected
+  typed array, an out-of-range PBO offset, no frame, no image, a failed
+  conversion) leaves the level unknown. The SVG zero-size redefinition that
+  happens before ValidateTexFunc() drops the record too.
+- texStorage2D (WebGL2): Blink does not validate it, GL does. A call whose
+  arguments ES 3.0 TexStorage2D always rejects (levels, width or height < 1,
+  a size above the target's maximum, a non-square cube face, levels >
+  log2(max(w, h)) + 1) changes nothing, so the record stays as it was and
+  later definitions are recorded. Otherwise the levels are recorded when the
+  format is RGBA8, SRGB8_ALPHA8, RGB8 or SRGB8 and no pixel-local-storage pass
+  was ever begun on the context (ANGLE refuses storage for a texture attached
+  to the draw framebuffer while a pass is active; Blink knows only whether one
+  was ever begun); the texture is then immutable and the record stops
+  changing. Any other texStorage2D makes the texture "uncertain": it may or
+  may not have become immutable, so nothing is recorded for it again.
+- copyTexImage2D, compressedTexImage2D drop the level; generateMipmap drops
+  levels above 0.
+The GPU path is taken when the pair equals the one that defined the level,
+or the level came from texStorage2D with RGBA8 / SRGB8_ALPHA8 and the call
+is (RGBA, UNSIGNED_BYTE), or RGB8 / SRGB8 and (RGB, UNSIGNED_BYTE).
+Anything else, or no record: the ordinary validated upload (CPU image +
+TexSubImage2D, which raises the WebGL error on a real mismatch).
+Accepted limit: a definition Blink issued that ANGLE
+rejects (a PBO too small for an RGBA8 redefinition, a format/type
+combination Blink checks only enum by enum, a texStorage2D over the
+implementation's texture byte limit, out of memory) leaves a record for a
+definition that did not happen. The texSubImage2D(video) call is then a GPU
+copy into the old level, which ANGLE validates (level, rectangle), without
+the format/type check: what upstream does on every other platform, where
+texSubImage2D from video, canvas and ImageBitmap goes through
+TexImageViaGPU -> CopySubTextureCHROMIUM with no record at all. Where the
+ordinary upload would have raised INVALID_OPERATION, this path writes
+pixels; NOTES (0021) lists the sequences.
+Why: upstream turned the GPU path off for texSubImage2D on all Linux frames
+because it couldn't tell shared-memory SharedImages from GPU ones; since
+MappableSI it can. Hardware-decoded frames (V4L2 -> MailboxVideoFrameConverter,
+STORAGE_OPAQUE) therefore went through CreateUnacceleratedImageFromVideoFrame,
+a GPU-to-CPU readback per call: tools/test-xr, Chromium XR 157, 3840x1920
+60 fps HEVC: 10.8 distinct video frames/s reached the texture with texSubImage2D
+("sub") against 59.1 with texImage2D ("tex"), 1219 vs 22 skipped.
+Pages that update a video texture with
+texStorage2D(RGBA8 or SRGB8_ALPHA8) + texSubImage2D hit the texStorage case
+above (three.js r187 does not: it uses texImage2D for video textures).
+Origin: new for chromium-frame (tools/test-xr finding).
+
+diff --git a/third_party/blink/renderer/modules/webgl/webgl2_rendering_context_base.cc b/third_party/blink/renderer/modules/webgl/webgl2_rendering_context_base.cc
+index 9eb36fe..096e92e 100644
+--- a/third_party/blink/renderer/modules/webgl/webgl2_rendering_context_base.cc
++++ b/third_party/blink/renderer/modules/webgl/webgl2_rendering_context_base.cc
+@@ -1173,6 +1173,7 @@ void WebGL2RenderingContextBase::texImage2D(GLenum target,
+   ContextGL()->TexImage2D(
+       target, level, ConvertTexInternalFormat(internalformat, type), width,
+       height, border, format, type, reinterpret_cast<const void*>(offset));
++  RecordTexImage2DLevelSpec(params);  // chromium-frame 0021
+ }
+ 
+ void WebGL2RenderingContextBase::texSubImage2D(GLenum target,
+@@ -1877,6 +1878,50 @@ void WebGL2RenderingContextBase::texStorage2D(GLenum target,
+   }
+ 
+   ContextGL()->TexStorage2DEXT(target, levels, internalformat, width, height);
++  // chromium-frame 0021 (review 3 T11): the levels' format for the
++  // texSubImage2D(video) GPU path check. Review 7 (31-2): Blink does not
++  // validate texStorage2D, GL does, and its verdict is not known here.
++  if (tex) {
++    // Review 8 (8-4): arguments ES 3.0 TexStorage2D always rejects (levels,
++    // width or height < 1, a size above the target's maximum, a non-square
++    // cube face: INVALID_VALUE; levels > log2(max(w, h)) + 1:
++    // INVALID_OPERATION). A GL command that generates an error has no other
++    // effect, so the texture and its record stay as they were.
++    const GLint max_size = target == GL_TEXTURE_CUBE_MAP
++                               ? max_cube_map_texture_size_
++                               : max_texture_size_;
++    const bool certainly_rejected =
++        levels < 1 || width < 1 || height < 1 || width > max_size ||
++        height > max_size ||
++        (target == GL_TEXTURE_CUBE_MAP && width != height) ||
++        levels > WebGLTexture::ComputeLevelCount(width, height, 1);
++    if (!certainly_rejected) {
++      bool format_used_by_record = false;
++      switch (internalformat) {
++        case GL_RGBA8:
++        case GL_SRGB8_ALPHA8:
++        case GL_RGB8:
++        case GL_SRGB8:
++          format_used_by_record = true;
++          break;
++        default:
++          break;
++      }
++      // Record the levels only for the four formats the record is used for,
++      // and only if no pixel-local-storage pass can be active (review 8, 8-2:
++      // ANGLE then refuses storage for a texture attached to the draw
++      // framebuffer). Otherwise the call may have left the texture mutable or
++      // made it immutable: record nothing for this texture from now on.
++      // Not covered: a rejection for the implementation's size limit, or any
++      // other check made only in the GPU process (NOTES, 0021).
++      if (format_used_by_record &&
++          !HasActivatedPixelLocalStorageForLevelSpec()) {
++        tex->RecordStorage2D(levels, internalformat);
++      } else {
++        tex->MarkStorageUncertain();
++      }
++    }
++  }
+ }
+ 
+ void WebGL2RenderingContextBase::texStorage3D(GLenum target,
+@@ -2473,6 +2518,7 @@ void WebGL2RenderingContextBase::compressedTexImage2D(
+                       "src_length_override exceeds the supported range");
+     return;
+   }
++  ForgetTexLevelSpec(target, level);  // chromium-frame 0021
+   ContextGL()->CompressedTexImage2D(
+       target, level, internalformat, width, height, border, src_length_override,
+       data->ByteSpanMaybeShared().subspan(src_offset).data());
+@@ -2493,6 +2539,7 @@ void WebGL2RenderingContextBase::compressedTexImage2D(GLenum target,
+                       "no bound PIXEL_UNPACK_BUFFER");
+     return;
+   }
++  ForgetTexLevelSpec(target, level);  // chromium-frame 0021
+   ContextGL()->CompressedTexImage2D(target, level, internalformat, width,
+                                     height, border, image_size,
+                                     reinterpret_cast<uint8_t*>(offset));
+diff --git a/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.cc b/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.cc
+index 8e74397..f8bcaa9 100644
+--- a/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.cc
++++ b/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.cc
+@@ -3172,6 +3172,7 @@ void WebGLRenderingContextBase::compressedTexImage2D(
+                       "ArrayBufferView size exceeds the supported range");
+     return;
+   }
++  ForgetTexLevelSpec(target, level);  // chromium-frame 0021
+   ContextGL()->CompressedTexImage2D(target, level, internalformat, width,
+                                     height, border, data_length,
+                                     data->BaseAddressMaybeShared());
+@@ -3274,6 +3275,7 @@ void WebGLRenderingContextBase::copyTexImage2D(GLenum target,
+   if (!binder.Succeeded()) {
+     return;
+   }
++  ForgetTexLevelSpec(target, level);  // chromium-frame 0021
+   ContextGL()->CopyTexImage2D(target, level, internalformat, x, y, width,
+                               height, border);
+ }
+@@ -3801,8 +3803,11 @@ void WebGLRenderingContextBase::generateMipmap(GLenum target) {
+   if (isContextLost())
+     return;
+   MaybeEndPixelLocalStorageImplicit();
+-  if (!ValidateTextureBinding("generateMipmap", target))
++  WebGLTexture* texture = ValidateTextureBinding("generateMipmap", target);
++  if (!texture)
+     return;
++  // chromium-frame 0021: levels above the base take the base level's format.
++  texture->ForgetLevelSpecsAbove(0);
+   ContextGL()->GenerateMipmap(target);
+ }
+ 
+@@ -5906,6 +5911,7 @@ void WebGLRenderingContextBase::TexImageBase(const TexImageParams& params,
+           ConvertTexInternalFormat(params.internalformat, params.type),
+           *params.width, *params.height, params.border, params.format,
+           params.type, pixels);
++      RecordTexImage2DLevelSpec(params);  // chromium-frame 0021
+       break;
+     case kTexSubImage2D:
+       ContextGL()->TexSubImage2D(params.target, params.level, params.xoffset,
+@@ -5994,6 +6000,16 @@ bool WebGLRenderingContextBase::ValidateTexFunc(
+   if (!params.depth)
+     params.depth = 1;
+ 
++  // chromium-frame 0021 (review 3 T11, review 7 31-2): every texImage2D
++  // overload passes here before it can define the level. Whether it will is
++  // not known yet (checks after this one, a missing frame or image, a failed
++  // conversion can still end the call), so the level's record is dropped now;
++  // RecordTexImage2DLevelSpec() writes the new one where the GL call that
++  // defines the level is issued.
++  if (params.function_id == kTexImage2D) {
++    ForgetTexLevelSpec(params.target, params.level);
++  }
++
+   const char* function_name = GetTexImageFunctionName(params.function_id);
+   if (!ValidateTexFuncLevel(function_name, params.target, params.level))
+     return false;
+@@ -6308,6 +6324,9 @@ void WebGLRenderingContextBase::TexImageHelperHTMLImageElement(
+         // Zero-size SVG source.  (Re)define the texture level as 0x0 so
+         // follow-up texSubImage2D validation sees the correct dimensions.
+         ScopedUnpackParametersResetRestore temporary_reset_unpack(this);
++        // chromium-frame 0021: this redefines the level without passing
++        // ValidateTexFunc(); drop its record.
++        ForgetTexLevelSpec(params.target, params.level);
+         ContextGL()->TexImage2D(
+             params.target, params.level,
+             ConvertTexInternalFormat(params.format, params.type), 0, 0, 0,
+@@ -6773,6 +6792,7 @@ void WebGLRenderingContextBase::TexImageHelperMediaVideoFrame(
+             media_video_frame.get(), params.level, adjusted_internalformat,
+             params.format, params.type, params.GetDestinationOrigin(),
+             alpha_type)) {
++      RecordTexImage2DLevelSpec(params);  // chromium-frame 0021
+       return;
+     } else if (params.function_id == kTexSubImage2D &&
+                media::PaintCanvasVideoRenderer::TexSubImage2D(
+@@ -6808,6 +6828,7 @@ void WebGLRenderingContextBase::TexImageHelperMediaVideoFrame(
+             rgb_si_cache, yuv_si_cache, params.target, texture->Object(),
+             adjusted_internalformat, params.format, params.type, params.level,
+             params.GetDestinationAlphaType(), params.GetDestinationOrigin())) {
++      RecordTexImage2DLevelSpec(params);  // chromium-frame 0021
+       return;
+     }
+ 
+@@ -6851,6 +6872,7 @@ void WebGLRenderingContextBase::TexImageHelperMediaVideoFrame(
+             std::move(media_video_frame), gl,
+             raster_context_provider->ContextSupport(),
+             std::move(sync_callback));
++        RecordTexImage2DLevelSpec(params);  // chromium-frame 0021
+         return;
+       }
+ 
+@@ -6859,6 +6881,7 @@ void WebGLRenderingContextBase::TexImageHelperMediaVideoFrame(
+               params.target, texture->Object(), adjusted_internalformat,
+               params.format, params.type, params.level, dst_alpha_type,
+               params.GetDestinationOrigin())) {
++        RecordTexImage2DLevelSpec(params);  // chromium-frame 0021
+         return;
+       }
+     }
+@@ -6877,7 +6900,27 @@ void WebGLRenderingContextBase::TexImageHelperMediaVideoFrame(
+   // Linux when used with frames backed by SharedImages holding shared memory.
+   // We don't have a way to differentiate this case from that of true texture
+   // backed frames, so for now limit GPU texturing to TexImage2D.
+-  const bool function_supports_gpu_teximage = params.function_id == kTexImage2D;
++  // chromium-frame 0021: MappableSI now tells them apart. A frame whose
++  // SharedImage is not shared memory (hardware decoder output) takes the GPU
++  // path for TexSubImage2D too; otherwise every texSubImage2D(video) read the
++  // decoded frame back to the CPU (Steam Frame, 3840x1920 60 fps video: 11
++  // distinct frames/s instead of 59). Shared-memory frames keep the CPU path.
++  const bool frame_is_gpu_resident =
++      media_video_frame->HasSharedImage() &&
++      !(media_video_frame->HasMappableSharedImage() &&
++        !media_video_frame->HasNativeMappableSharedImage());
++  // Review 3 T11: the GPU copy does not check the call's format/type pair
++  // against the destination level, the ordinary path does. Take the GPU path
++  // only when the level is known to accept the pair (WebGLTexture level
++  // record); otherwise the ordinary path keeps the WebGL errors.
++  const bool sub_image_pair_matches_level =
++      params.function_id == kTexSubImage2D &&
++      texture->SubImageFormatMatchesLevel(params.target, params.level,
++                                          params.format, params.type);
++  const bool function_supports_gpu_teximage =
++      params.function_id == kTexImage2D ||
++      (params.function_id == kTexSubImage2D && frame_is_gpu_resident &&
++       sub_image_pair_matches_level);
+ #else
+   const bool function_supports_gpu_teximage =
+       params.function_id == kTexImage2D || params.function_id == kTexSubImage2D;
+@@ -8226,6 +8269,43 @@ ScriptValue WebGLRenderingContextBase::GetWebGLIntArrayParameter(
+                   DOMInt32Array::Create(base::span(value).first(length)));
+ }
+ 
++WebGLTexture* WebGLRenderingContextBase::BoundTexture2DForLevelSpec(
++    GLenum target) {
++  switch (target) {
++    case GL_TEXTURE_2D:
++      return texture_units_[active_texture_unit_].texture2d_binding_.Get();
++    case GL_TEXTURE_CUBE_MAP_POSITIVE_X:
++    case GL_TEXTURE_CUBE_MAP_NEGATIVE_X:
++    case GL_TEXTURE_CUBE_MAP_POSITIVE_Y:
++    case GL_TEXTURE_CUBE_MAP_NEGATIVE_Y:
++    case GL_TEXTURE_CUBE_MAP_POSITIVE_Z:
++    case GL_TEXTURE_CUBE_MAP_NEGATIVE_Z:
++      return texture_units_[active_texture_unit_]
++          .texture_cube_map_binding_.Get();
++    default:
++      return nullptr;
++  }
++}
++
++void WebGLRenderingContextBase::ForgetTexLevelSpec(GLenum target,
++                                                   GLint level) {
++  if (WebGLTexture* texture = BoundTexture2DForLevelSpec(target)) {
++    texture->ForgetLevelSpec(target, level);
++  }
++}
++
++void WebGLRenderingContextBase::RecordTexImage2DLevelSpec(
++    const TexImageParams& params) {
++  if (params.function_id != kTexImage2D) {
++    return;
++  }
++  if (WebGLTexture* texture = BoundTexture2DForLevelSpec(params.target)) {
++    texture->RecordLevelSpec(params.target, params.level,
++                             static_cast<GLenum>(params.internalformat),
++                             params.format, params.type);
++  }
++}
++
+ WebGLTexture* WebGLRenderingContextBase::ValidateTexture2DBinding(
+     const char* function_name,
+     GLenum target,
+diff --git a/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.h b/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.h
+index bcd1dae..4e1ffb6 100644
+--- a/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.h
++++ b/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.h
+@@ -1448,6 +1448,25 @@ class MODULES_EXPORT WebGLRenderingContextBase
+                                          GLenum target,
+                                          bool validate_opaque_textures = false);
+ 
++  // chromium-frame 0021 (review 3 T11): the texture bound to a 2D or cube-face
++  // target, or null. Generates no GL errors.
++  WebGLTexture* BoundTexture2DForLevelSpec(GLenum target);
++  // Drops the level record (WebGLTexture::RecordLevelSpec) for a level whose
++  // definition is about to change or may change (every texImage2D attempt,
++  // copyTexImage2D, compressedTexImage2D).
++  void ForgetTexLevelSpec(GLenum target, GLint level);
++  // Records the level a texImage2D call has just defined, with the GL call's
++  // internalformat/format/type. Called only right after that GL call was
++  // issued (review 7, 31-2); does nothing for other functions.
++  void RecordTexImage2DLevelSpec(const TexImageParams& params);
++  // Review 8 (8-2): whether a pixel-local-storage pass was ever begun on this
++  // context (Blink keeps only this sticky flag, not whether a pass is active
++  // now). While one is active, ANGLE refuses texStorage2D on a texture
++  // attached to the draw framebuffer, which Blink cannot see.
++  bool HasActivatedPixelLocalStorageForLevelSpec() const {
++    return has_activated_pixel_local_storage_;
++  }
++
+   void AddExtensionSupportedFormatsTypes();
+   void AddExtensionSupportedFormatsTypesWebGL2();
+ 
+diff --git a/third_party/blink/renderer/modules/webgl/webgl_texture.cc b/third_party/blink/renderer/modules/webgl/webgl_texture.cc
+index 028ef81..61a883e 100644
+--- a/third_party/blink/renderer/modules/webgl/webgl_texture.cc
++++ b/third_party/blink/renderer/modules/webgl/webgl_texture.cc
+@@ -90,6 +90,119 @@ int WebGLTexture::MapTargetToIndex(GLenum target) const {
+   return -1;
+ }
+ 
++void WebGLTexture::RecordLevelSpec(GLenum target,
++                                   GLint level,
++                                   GLenum internalformat,
++                                   GLenum format,
++                                   GLenum type) {
++  if (storage_state_ != StorageState::kNone) {
++    return;
++  }
++  ForgetLevelSpec(target, level);
++  const int face = MapTargetToIndex(target);
++  if (face < 0 || level < 0) {
++    return;
++  }
++  level_specs_.push_back(LevelSpec{face, level, internalformat, format, type});
++}
++
++void WebGLTexture::RecordStorage2D(GLsizei levels, GLenum internalformat) {
++  if (storage_state_ != StorageState::kNone) {
++    // kKnown: already immutable, GL rejects a second texStorage2D.
++    // kUncertain: still unknown whether the first one took effect.
++    return;
++  }
++  int faces = 0;
++  if (target_ == GL_TEXTURE_2D) {
++    faces = 1;
++  } else if (target_ == GL_TEXTURE_CUBE_MAP) {
++    faces = 6;
++  }
++  if (!faces || levels <= 0) {
++    MarkStorageUncertain();
++    return;
++  }
++  level_specs_.clear();
++  storage_state_ = StorageState::kKnown;
++  // GL caps the level count at log2(max size) + 1; 32 bounds the record.
++  const GLint level_count = levels < 32 ? levels : 32;
++  for (int face = 0; face < faces; ++face) {
++    for (GLint level = 0; level < level_count; ++level) {
++      level_specs_.push_back(LevelSpec{face, level, internalformat, 0, 0});
++    }
++  }
++}
++
++void WebGLTexture::MarkStorageUncertain() {
++  if (storage_state_ == StorageState::kKnown) {
++    // Immutable already: GL rejects this call, the record stays right.
++    return;
++  }
++  storage_state_ = StorageState::kUncertain;
++  level_specs_.clear();
++}
++
++void WebGLTexture::ForgetLevelSpec(GLenum target, GLint level) {
++  if (storage_state_ != StorageState::kNone) {
++    // kKnown: immutable levels cannot be redefined. kUncertain: no records.
++    return;
++  }
++  const int face = MapTargetToIndex(target);
++  for (wtf_size_t i = level_specs_.size(); i > 0; --i) {
++    const LevelSpec& spec = level_specs_[i - 1];
++    if (face < 0 || (spec.face == face && spec.level == level)) {
++      level_specs_.EraseAt(i - 1);
++    }
++  }
++}
++
++void WebGLTexture::ForgetLevelSpecsAbove(GLint level) {
++  if (storage_state_ != StorageState::kNone) {
++    return;
++  }
++  for (wtf_size_t i = level_specs_.size(); i > 0; --i) {
++    if (level_specs_[i - 1].level > level) {
++      level_specs_.EraseAt(i - 1);
++    }
++  }
++}
++
++bool WebGLTexture::SubImageFormatMatchesLevel(GLenum target,
++                                              GLint level,
++                                              GLenum format,
++                                              GLenum type) const {
++  const int face = MapTargetToIndex(target);
++  if (face < 0) {
++    return false;
++  }
++  for (const LevelSpec& spec : level_specs_) {
++    if (spec.face != face || spec.level != level) {
++      continue;
++    }
++    if (spec.format) {
++      // Defined by texImage2D: the pair that defined the level is valid for
++      // it. Other valid pairs (e.g. RGB565 + UNSIGNED_SHORT_5_6_5) take the
++      // ordinary path, which is correct, only slower.
++      return spec.format == format && spec.type == type;
++    }
++    // Allocated by texStorage2D: only the sized formats with one valid pair.
++    if (type != GL_UNSIGNED_BYTE) {
++      return false;
++    }
++    switch (spec.internalformat) {
++      case GL_RGBA8:
++      case GL_SRGB8_ALPHA8:
++        return format == GL_RGBA;
++      case GL_RGB8:
++      case GL_SRGB8:
++        return format == GL_RGB;
++      default:
++        return false;
++    }
++  }
++  return false;
++}
++
+ GLint WebGLTexture::ComputeLevelCount(GLsizei width,
+                                       GLsizei height,
+                                       GLsizei depth) {
+diff --git a/third_party/blink/renderer/modules/webgl/webgl_texture.h b/third_party/blink/renderer/modules/webgl/webgl_texture.h
+index ec5424a..49bcdc9 100644
+--- a/third_party/blink/renderer/modules/webgl/webgl_texture.h
++++ b/third_party/blink/renderer/modules/webgl/webgl_texture.h
+@@ -27,6 +27,7 @@
+ #define THIRD_PARTY_BLINK_RENDERER_MODULES_WEBGL_WEBGL_TEXTURE_H_
+ 
+ #include "third_party/blink/renderer/modules/webgl/webgl_object.h"
++#include "third_party/blink/renderer/platform/wtf/vector.h"
+ 
+ namespace blink {
+ 
+@@ -49,6 +50,37 @@ class WebGLTexture : public WebGLObject {
+   // See https://www.w3.org/TR/webxrlayers-1/#opaque-texture.
+   virtual bool IsOpaqueTexture() const { return false; }
+ 
++  // chromium-frame 0021 (review 3 T11): what the page last specified for each
++  // 2D / cube-face level, so texSubImage2D(video) takes the GPU copy only when
++  // its format/type pair is valid for the destination level. The GPU copy
++  // (CopySubTextureCHROMIUM) does not check the pair against the level; the
++  // ordinary upload path does. No record means "unknown": ordinary path.
++  // Review 7 (31-2): a record describes only a definition that was issued to
++  // GL after all of Blink's checks passed (RecordLevelSpec is called where
++  // the GL TexImage2D is issued, never before a check that can still reject
++  // the call); a definition that was attempted but may not have happened
++  // drops the record (ForgetLevelSpec), it never keeps or invents one.
++  void RecordLevelSpec(GLenum target,
++                       GLint level,
++                       GLenum internalformat,
++                       GLenum format,
++                       GLenum type);
++  // texStorage2D whose arguments passed the checks GL makes (levels, sizes,
++  // one of the four 8-bit formats the record is used for): the texture is
++  // immutable with `internalformat` on every level.
++  void RecordStorage2D(GLsizei levels, GLenum internalformat);
++  // Any other texStorage2D: GL may or may not have made the texture
++  // immutable, so from now on nothing is recorded for this texture (a later
++  // texImage2D may or may not redefine a level) and every texSubImage2D of
++  // it takes the ordinary path.
++  void MarkStorageUncertain();
++  void ForgetLevelSpec(GLenum target, GLint level);
++  void ForgetLevelSpecsAbove(GLint level);
++  bool SubImageFormatMatchesLevel(GLenum target,
++                                  GLint level,
++                                  GLenum format,
++                                  GLenum type) const;
++
+  protected:
+   // Constructor for WebGLUnownedTexture.
+   explicit WebGLTexture(WebGLContextObjectSupport* ctx,
+@@ -63,6 +95,22 @@ class WebGLTexture : public WebGLObject {
+   int MapTargetToIndex(GLenum) const;
+ 
+   GLenum target_;
++
++  // chromium-frame 0021: see RecordLevelSpec().
++  struct LevelSpec {
++    int face;
++    GLint level;
++    GLenum internalformat;
++    GLenum format;  // 0 for levels allocated by texStorage2D.
++    GLenum type;
++  };
++  Vector<LevelSpec> level_specs_;
++  // kKnown: a texStorage2D with valid arguments was issued; the levels are
++  // immutable and later respecification calls fail in GL, so the record stops
++  // changing. kUncertain: a texStorage2D that GL may have rejected was issued;
++  // nothing is recorded any more (review 7, 31-2).
++  enum class StorageState { kNone, kKnown, kUncertain };
++  StorageState storage_state_ = StorageState::kNone;
+ };
+ 
+ }  // namespace blink

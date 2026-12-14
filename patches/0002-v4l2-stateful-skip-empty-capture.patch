@@ -1,0 +1,33 @@
+chromium-frame 0002: V4L2 stateful decoder: skip empty CAPTURE buffers
+
+What: a dequeued CAPTURE (decoded picture) buffer with no payload
+(bytesused <= data_offset on plane 0) is recycled instead of being output
+as a video frame. LAST-buffer (drain) handling still runs first.
+Why: iris returns empty CAPTURE buffers between displayed frames (seen with
+AV1); outputting them shows the buffer's stale contents (blinking) and
+inflates decoded/dropped counters.
+Origin: mmis1000/chromium-webxr-steam-frame patches/0004-v4l2-stateful-skip-
+empty-capture.patch (158.0.8127.107). Ported to 159.0.8154.58 unchanged
+(same surrounding code).
+
+diff --git a/media/gpu/v4l2/v4l2_stateful_video_decoder.cc b/media/gpu/v4l2/v4l2_stateful_video_decoder.cc
+index a1e30af..1f52266 100644
+--- a/media/gpu/v4l2/v4l2_stateful_video_decoder.cc
++++ b/media/gpu/v4l2/v4l2_stateful_video_decoder.cc
+@@ -989,6 +989,16 @@ void V4L2StatefulVideoDecoder::TryAndDequeueCAPTUREQueueBuffers() {
+         std::move(flush_cb_).Run(DecoderStatus::Codes::kOk);
+       }
+       return;
++    } else if (dequeued_buffer->GetPlaneBytesUsed(0) <=
++               dequeued_buffer->GetPlaneDataOffset(0)) {
++      // Iris (Steam Frame) can return empty CAPTURE buffers, e.g. between
++      // displayed AV1 frames. Recycle them (|dequeued_buffer| goes back to
++      // |CAPTURE_queue_| when released) without presenting the buffer's
++      // previous pixel contents.
++      VLOGF(3) << "Ignoring empty CAPTURE buffer";
++      if (!DrainOUTPUTQueue()) {
++        LOG(ERROR) << "Failed to drain resources from |OUTPUT_queue_|.";
++      }
+     } else if (!dequeued_buffer->IsError()) {
+       // IsError() doesn't flag a fatal error, but more a discard-this-buffer
+       // marker. This is seen -seldom- from venus driver (QC) when entering a

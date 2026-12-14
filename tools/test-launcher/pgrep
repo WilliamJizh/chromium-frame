@@ -1,0 +1,2 @@
+#!/bin/sh
+echo "pgrep $*" >> "$STUB_LOG"; [ -n "$STUB_VR_RUNNING" ]

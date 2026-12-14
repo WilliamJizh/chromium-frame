@@ -1,0 +1,201 @@
+chromium-frame 0026: WebXR on Linux OpenXR: hand the intermediate images over between devices properly
+
+What: the OpenXR Vulkan context enables VK_EXT_queue_family_foreign when the
+device has it. Each copy (or 0022 blit) out of an intermediate image now
+acquires the image from the external side (srcQueueFamilyIndex
+VK_QUEUE_FAMILY_FOREIGN_EXT, or VK_QUEUE_FAMILY_EXTERNAL without the
+extension; dstQueueFamilyIndex the session queue's family; oldLayout
+GENERAL) and releases it back after the transfer (reverse indices,
+newLayout GENERAL). A newly made LINEAR exportable image is released to the
+external side in GENERAL once, before the page draws into it
+(ReleaseNewImageToExternal, one-time command buffer, waited for), so the
+first copy no longer reads it from UNDEFINED. Swapchain image barriers are
+unchanged (QUEUE_FAMILY_IGNORED, session queue).
+Why: the images are EXCLUSIVE and written by another
+device/API (the GPU process's GL or ANGLE, which releases dma-buf images to
+the foreign queue family in GENERAL). Without an acquire, Vulkan does not
+make that side's writes available to this device and the contents are not
+defined; a transition from UNDEFINED may discard them. 159's CPU wait
+(WaitOnSyncFd waits for the page's sync file before the copy) orders the
+copy after the writes in time, but it is neither the ownership transfer nor
+the memory dependency, so it does not make this path correct; it is needed
+with and without 0025. On Turnip the LINEAR and UBWC
+(0x0500000000000001) images had shown correct pictures without it, which
+is driver behaviour, not a guarantee.
+Device: VK_EXT_queue_family_foreign is offered by Turnip on the Frame
+(tools/test-xr/tools/vk_device_exts.py).
+Origin: new for chromium-frame. 0025 applies on top of it.
+
+diff --git a/device/vr/openxr/linux/openxr_vulkan_context.cc b/device/vr/openxr/linux/openxr_vulkan_context.cc
+index b0f6675..02cfb95 100644
+--- a/device/vr/openxr/linux/openxr_vulkan_context.cc
++++ b/device/vr/openxr/linux/openxr_vulkan_context.cc
+@@ -253,6 +253,10 @@ bool OpenXrVulkanContext::Initialize(XrInstance instance, XrSystemId system) {
+   MaybeAdd(VK_KHR_EXTERNAL_FENCE_EXTENSION_NAME);
+   const bool has_external_fence_fd =
+       MaybeAdd(VK_KHR_EXTERNAL_FENCE_FD_EXTENSION_NAME);
++  // chromium-frame: queue family ownership of the intermediate images moves
++  // between this device and the GPU process's GL/ANGLE (a foreign user).
++  has_queue_family_foreign_ =
++      MaybeAdd(VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME);
+ 
+   float queue_priority = 1.0f;
+   VkDeviceQueueCreateInfo queue_ci{};
+@@ -461,6 +465,14 @@ bool OpenXrVulkanContext::CreateExportableImage(const gfx::Size& size,
+   out_image->offset = static_cast<uint32_t>(layout.offset);
+   out_image->allocation_size = layout.size;
+   out_image->dma_buf_fd = ExportImageMemoryFd(*out_image);
++  // chromium-frame: the page draws into it next, through the GPU process.
++  // Give it to that side in the layout and ownership the copies expect
++  // (GENERAL, external queue family) instead of reading it from UNDEFINED.
++  if (!ReleaseNewImageToExternal(*out_image)) {
++    DLOG(ERROR) << __func__ << ": initial ownership release failed";
++    DestroyIntermediateImage(*out_image);
++    return false;
++  }
+   // chromium-frame 0022 (review 3 T5): LINEAR tiling's features.
+   VkFormatProperties format_props{};
+   vkGetPhysicalDeviceFormatProperties(binding_.physicalDevice, format,
+@@ -469,6 +481,75 @@ bool OpenXrVulkanContext::CreateExportableImage(const gfx::Size& size,
+   return true;
+ }
+ 
++uint32_t OpenXrVulkanContext::ExternalQueueFamily() const {
++  return has_queue_family_foreign_ ? VK_QUEUE_FAMILY_FOREIGN_EXT
++                                   : VK_QUEUE_FAMILY_EXTERNAL;
++}
++
++bool OpenXrVulkanContext::ReleaseNewImageToExternal(IntermediateImage& image) {
++  if (vk_command_pool_ == VK_NULL_HANDLE || vk_queue_ == VK_NULL_HANDLE) {
++    return false;
++  }
++  VkCommandBufferAllocateInfo cb_ai{
++      VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
++  cb_ai.commandPool = vk_command_pool_;
++  cb_ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
++  cb_ai.commandBufferCount = 1;
++  VkCommandBuffer command_buffer = VK_NULL_HANDLE;
++  if (vkAllocateCommandBuffers(vk_device_, &cb_ai, &command_buffer) !=
++      VK_SUCCESS) {
++    return false;
++  }
++  VkFence fence = VK_NULL_HANDLE;
++  VkFenceCreateInfo fence_ci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
++  bool ok = vkCreateFence(vk_device_, &fence_ci, nullptr, &fence) == VK_SUCCESS;
++
++  VkCommandBufferBeginInfo begin_info{
++      VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
++  begin_info.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
++  ok = ok && vkBeginCommandBuffer(command_buffer, &begin_info) == VK_SUCCESS;
++  if (ok) {
++    VkImageMemoryBarrier release{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
++    release.srcAccessMask = 0;
++    release.dstAccessMask = 0;  // Ignored for a release.
++    release.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
++    release.newLayout = VK_IMAGE_LAYOUT_GENERAL;
++    release.srcQueueFamilyIndex = binding_.queueFamilyIndex;
++    release.dstQueueFamilyIndex = ExternalQueueFamily();
++    release.image = image.image;
++    release.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
++    vkCmdPipelineBarrier(command_buffer, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
++                         VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr,
++                         0, nullptr, 1, &release);
++    ok = vkEndCommandBuffer(command_buffer) == VK_SUCCESS;
++  }
++  VkResult result = VK_ERROR_INITIALIZATION_FAILED;
++  bool may_be_running = false;
++  if (ok) {
++    VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
++    submit.commandBufferCount = 1;
++    submit.pCommandBuffers = &command_buffer;
++    result = vkQueueSubmit(vk_queue_, 1, &submit, fence);
++    if (result == VK_SUCCESS) {
++      result = vkWaitForFences(vk_device_, 1, &fence, VK_TRUE, UINT64_MAX);
++      may_be_running =
++          result != VK_SUCCESS && result != VK_ERROR_DEVICE_LOST;
++    }
++  }
++  // Kept (leaked) only if the submit may still be running.
++  if (!may_be_running) {
++    vkFreeCommandBuffers(vk_device_, vk_command_pool_, 1, &command_buffer);
++    if (fence != VK_NULL_HANDLE) {
++      vkDestroyFence(vk_device_, fence, nullptr);
++    }
++  }
++  if (result != VK_SUCCESS) {
++    return false;
++  }
++  image.current_layout = VK_IMAGE_LAYOUT_GENERAL;
++  return true;
++}
++
+ bool OpenXrVulkanContext::ImportDmaBufImage(
+     const gfx::NativePixmapHandle& handle,
+     const gfx::Size& size,
+@@ -827,16 +908,20 @@ bool OpenXrVulkanContext::TransferToSwapchainImage(
+     return false;
+   }
+ 
+-  // Transition src from its tracked layout (UNDEFINED on first use, GENERAL
+-  // afterwards) to TRANSFER_SRC_OPTIMAL. srcAccessMask=0 is correct because
++  // Transition src from its tracked layout (GENERAL: GBM imports, and
++  // exported images after ReleaseNewImageToExternal) to
++  // TRANSFER_SRC_OPTIMAL. srcAccessMask=0 is correct because
+   // WaitOnSyncFd already serialized the external GL writes on this queue.
+   VkImageMemoryBarrier src_barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+   src_barrier.srcAccessMask = 0;
+   src_barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+   src_barrier.oldLayout = src_image.current_layout;
+   src_barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+-  src_barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+-  src_barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++  // chromium-frame: acquire from the GPU process's side (it released the
++  // image in GENERAL; ANGLE: releaseToForeign), so its writes are visible
++  // and the contents defined. Swapchain barriers stay on this queue.
++  src_barrier.srcQueueFamilyIndex = ExternalQueueFamily();
++  src_barrier.dstQueueFamilyIndex = binding_.queueFamilyIndex;
+   src_barrier.image = src;
+   src_barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+ 
+@@ -915,6 +1000,9 @@ bool OpenXrVulkanContext::TransferToSwapchainImage(
+   src_barrier.dstAccessMask = 0;
+   src_barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+   src_barrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
++  // chromium-frame: and release it back for the page's next frame.
++  src_barrier.srcQueueFamilyIndex = binding_.queueFamilyIndex;
++  src_barrier.dstQueueFamilyIndex = ExternalQueueFamily();
+   vkCmdPipelineBarrier(vk_command_buffer_, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                        VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 0,
+                        nullptr, 1, &src_barrier);
+diff --git a/device/vr/openxr/linux/openxr_vulkan_context.h b/device/vr/openxr/linux/openxr_vulkan_context.h
+index 2a45956..d84f62a 100644
+--- a/device/vr/openxr/linux/openxr_vulkan_context.h
++++ b/device/vr/openxr/linux/openxr_vulkan_context.h
+@@ -138,6 +138,15 @@ class DEVICE_VR_EXPORT OpenXrVulkanContext {
+   VkFormatFeatureFlags GetDrmModifierTilingFeatures(VkFormat format,
+                                                     uint64_t modifier);
+ 
++  // chromium-frame: VK_QUEUE_FAMILY_FOREIGN_EXT with the extension, else
++  // VK_QUEUE_FAMILY_EXTERNAL (core 1.1).
++  uint32_t ExternalQueueFamily() const;
++
++  // chromium-frame: hands a newly made exportable image to the external side
++  // before the page draws into it: UNDEFINED -> GENERAL and released to
++  // ExternalQueueFamily(), as every copy leaves it. Waits for the submit.
++  bool ReleaseNewImageToExternal(IntermediateImage& image);
++
+   // Cleans up the command pool and command buffer.
+   void DestroyCommandPool();
+ 
+@@ -164,6 +173,11 @@ class DEVICE_VR_EXPORT OpenXrVulkanContext {
+ 
+   // From VK_KHR_external_fence_fd; null without it.
+   PFN_vkImportFenceFdKHR import_fence_fd_ = nullptr;
++
++  // chromium-frame: VK_EXT_queue_family_foreign enabled. The intermediate
++  // images are written by the GPU process (another driver/API instance) and
++  // read here; queue family ownership moves to/from ExternalQueueFamily().
++  bool has_queue_family_foreign_ = false;
+   // chromium-frame: not in gpu::VulkanFunctionPointers; resolved with
+   // vkGetDeviceProcAddr. Used by ScaleToSwapchainImage().
+   PFN_vkCmdBlitImage cmd_blit_image_ = nullptr;

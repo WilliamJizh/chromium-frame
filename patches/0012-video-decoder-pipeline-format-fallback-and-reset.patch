@@ -1,0 +1,51 @@
+chromium-frame 0012: VideoDecoderPipeline: no null frame pool, deferred resolution change survives Reset
+
+What: (1) PickDecoderOutputFormat() returns kFailedToCreateImageProcessor
+instead of dereferencing the null |main_frame_pool_| (dropped by the Linux
+V4L2 path when the decoder allocates its own buffers) when a later format
+change needs an image processor; the decoder turns that into a decode
+error (formerly part of 0010). (2) OnResetDone() calls
+CallApplyResolutionChangeIfNeeded() after aborting pending frames and
+before posting the reset callback.
+Why (2): ResetTask() clears |need_apply_new_resolution|. A resolution change
+the decoder announces between ResetTask() and OnResetDone() can be deferred
+by PrepareChangeResolution() while frames are pending; OnResetDone() aborts
+those frames, and nothing else calls CallApplyResolutionChangeIfNeeded()
+(only a converted frame does). The decoder's own repeat request (0010)
+covers the other ordering, a change announced before Reset().
+Origin: new for chromium-frame. Ported to 159.0.8154.58.
+
+diff --git a/media/gpu/chromeos/video_decoder_pipeline.cc b/media/gpu/chromeos/video_decoder_pipeline.cc
+index 7452bce..97a1c44 100644
+--- a/media/gpu/chromeos/video_decoder_pipeline.cc
++++ b/media/gpu/chromeos/video_decoder_pipeline.cc
+@@ -885,6 +885,14 @@ void VideoDecoderPipeline::OnResetDone(base::OnceClosure reset_cb) {
+   drop_transcrypted_buffers_ = false;
+ #endif  // BUILDFLAG(IS_CHROMEOS)
+ 
++  // A resolution change the decoder announced after ResetTask() cleared
++  // |need_apply_new_resolution| may have been deferred by
++  // PrepareChangeResolution() because frames were still pending; they have
++  // just been aborted and no frame conversion will come back to apply it.
++  // (A decoder that keeps its session across Reset(), V4L2 on iris, gets no
++  // new V4L2_EVENT_SOURCE_CHANGE for it.)
++  CallApplyResolutionChangeIfNeeded();
++
+   client_task_runner_->PostTask(FROM_HERE, std::move(reset_cb));
+ }
+ 
+@@ -1344,6 +1352,14 @@ VideoDecoderPipeline::PickDecoderOutputFormat(
+     // |output_storage_type|.
+     // TODO(nhebert): Clean up this comment after the NativePixmap migration
+     // completes.
++    if (!main_frame_pool_) {
++      // The Linux V4L2 path above drops |main_frame_pool_| when the decoder
++      // allocates its own buffers; a later format change that needs
++      // conversion has no pool to convert into. Fail the format pick (the
++      // decoder reports a decode error) instead of dereferencing null.
++      LOG(ERROR) << "No frame pool for an ImageProcessor's output";
++      return base::unexpected(CroStatus::Codes::kFailedToCreateImageProcessor);
++    }
+     const VideoFrame::StorageType output_storage_type =
+         main_frame_pool_->GetFrameStorageType();
+     image_processor = ImageProcessorFactory::CreateWithInputCandidates(

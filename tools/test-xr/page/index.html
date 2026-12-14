@@ -1,0 +1,17 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>test-xr: WebXR video measurement</title>
+<link rel="icon" href="data:,">
+<meta name="viewport" content="width=device-width">
+<style>
+  body { margin: 0; background: #111; color: #ccc; font: 14px system-ui, sans-serif; }
+  #log { white-space: pre-wrap; padding: 8px; }
+  video { width: 320px; }
+  button { font-size: 20px; padding: 12px 24px; margin: 8px; }
+</style>
+<body>
+<button id="go">Enter VR</button>
+<video id="v" muted playsinline loop preload="auto"></video>
+<div id="log"></div>
+<script type="module" src="player.js"></script>
+</body>

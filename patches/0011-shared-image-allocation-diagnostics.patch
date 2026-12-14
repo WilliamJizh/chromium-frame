@@ -1,0 +1,156 @@
+chromium-frame 0011: SharedImage diagnostics for multi-planar (video) allocations
+
+What: (1) OzoneImageBackingFactory::IsSupported() logs one LOG(WARNING) per
+distinct format + SharedImage usage when 0005's rule leaves an allocation to
+the next backing factory (format, usage label, first size). (2)
+SharedImageFactory::GetFactoryByUsage() logs one LOG(WARNING) per distinct
+format + usage + GMB type naming the backing factory that took a
+multi-planar SharedImage (WrappedSkImage, GLTexture, AngleVulkan, EGLImage,
+Ozone, ExternalVkImage, or "other" with the enum value).
+Why: 0005 is diagnosed by reading only; the 158 log had no caller, usage,
+label or GMB type. The first run on the headset must show which allocation
+0005 catches and which factory then serves it (factory order in
+SharedImageFactory: WrappedSkImage, GLTexture, AngleVulkan when
+VulkanFromANGLE, EGLImage, Ozone, ExternalVkImage when Skia is on Vulkan;
+first match wins). The SharedImage debug label is not passed to
+IsSupported() or GetFactoryByUsage(); when no factory accepts,
+LogGetFactoryFailed() already logs it. Single-planar formats are not logged;
+the multi-planar check is one branch per allocation, the set lookup runs only
+for multi-planar formats.
+Origin: new for chromium-frame. Ported to
+159.0.8154.58 on top of 0005.
+
+diff --git a/gpu/command_buffer/service/shared_image/ozone_image_backing_factory.cc b/gpu/command_buffer/service/shared_image/ozone_image_backing_factory.cc
+index 41d6f0f..41da691 100644
+--- a/gpu/command_buffer/service/shared_image/ozone_image_backing_factory.cc
++++ b/gpu/command_buffer/service/shared_image/ozone_image_backing_factory.cc
+@@ -7,8 +7,13 @@
+ #include <dawn/dawn_proc_table.h>
+ #include <dawn/native/DawnNative.h>
+ 
++#include <set>
++#include <string>
++
+ #include "base/logging.h"
+ #include "base/memory/scoped_refptr.h"
++#include "base/no_destructor.h"
++#include "base/synchronization/lock.h"
+ #include "build/build_config.h"
+ #include "build/chromecast_buildflags.h"
+ #include "components/viz/common/resources/shared_image_format_utils.h"
+@@ -237,6 +242,34 @@ std::unique_ptr<SharedImageBacking> OzoneImageBackingFactory::CreateSharedImage(
+                                    buffer_usage);
+ }
+ 
++namespace {
++
++// Says once per format + usage that IsSupported() left an allocation to the
++// next backing factory because the platform can't allocate it (see there), so
++// the first run on a device shows which allocations that rule catches.
++// IsSupported() gets no debug label: SharedImageFactory::GetFactoryByUsage()
++// logs the factory that then took a multi-planar allocation, and
++// LogGetFactoryFailed() the label if none did.
++void LogAllocationLeftToNextFactoryOnce(viz::SharedImageFormat format,
++                                        SharedImageUsageSet usage,
++                                        const gfx::Size& size) {
++  static base::NoDestructor<base::Lock> lock;
++  static base::NoDestructor<std::set<std::string>> logged;
++  const std::string usage_label = CreateLabelForSharedImageUsage(usage);
++  {
++    base::AutoLock auto_lock(*lock);
++    if (!logged->insert(format.ToString() + "|" + usage_label).second) {
++      return;
++    }
++  }
++  LOG(WARNING) << "Ozone platform can't allocate " << format.ToString()
++               << " for SharedImage usage " << usage_label << " (first size "
++               << size.ToString()
++               << "); left to the next SharedImage backing factory";
++}
++
++}  // namespace
++
+ bool OzoneImageBackingFactory::IsSupported(
+     SharedImageUsageSet usage,
+     viz::SharedImageFormat format,
+@@ -287,6 +320,7 @@ bool OzoneImageBackingFactory::IsSupported(
+                                                        GetBufferUsage(usage)) &&
+       !factory->CanCreateNativePixmapForFormatAndUsage(
+           format, gfx::BufferUsage::GPU_READ)) {
++    LogAllocationLeftToNextFactoryOnce(format, usage, size);
+     return false;
+   }
+ 
+diff --git a/gpu/command_buffer/service/shared_image/shared_image_factory.cc b/gpu/command_buffer/service/shared_image/shared_image_factory.cc
+index ad951aa..684da48 100644
+--- a/gpu/command_buffer/service/shared_image/shared_image_factory.cc
++++ b/gpu/command_buffer/service/shared_image/shared_image_factory.cc
+@@ -8,12 +8,16 @@
+ 
+ #include <array>
+ #include <memory>
++#include <set>
++#include <string>
+ #include <vector>
+ 
+ #include "base/debug/crash_logging.h"
+ #include "base/debug/dump_without_crashing.h"
+ #include "base/metrics/histogram_functions.h"
++#include "base/no_destructor.h"
+ #include "base/strings/string_split.h"
++#include "base/synchronization/lock.h"
+ #include "base/trace_event/memory_dump_manager.h"
+ #include "build/build_config.h"
+ #include "build/chromecast_buildflags.h"
+@@ -191,6 +195,25 @@ std::vector<viz::SharedImageFormat> GetSkiaWritableYUVFormats(
+   return formats;
+ }
+ 
++const char* BackingTypeName(SharedImageBackingType type) {
++  switch (type) {
++    case SharedImageBackingType::kWrappedSkImage:
++      return "WrappedSkImage";
++    case SharedImageBackingType::kGLTexture:
++      return "GLTexture";
++    case SharedImageBackingType::kAngleVulkan:
++      return "AngleVulkan";
++    case SharedImageBackingType::kEGLImage:
++      return "EGLImage";
++    case SharedImageBackingType::kOzone:
++      return "Ozone";
++    case SharedImageBackingType::kExternalVkImage:
++      return "ExternalVkImage";
++    default:
++      return "other";
++  }
++}
++
+ }  // namespace
+ 
+ // static
+@@ -845,6 +868,25 @@ SharedImageBackingFactory* SharedImageFactory::GetFactoryByUsage(
+     if (factory->CanCreateSharedImage(SharedImageUsageSet(usage), format, size,
+                                       share_between_threads, gmb_type,
+                                       gr_context_type_, pixel_data)) {
++      if (format.is_multi_plane()) {
++        // Once per format + usage + buffer type: which backing factory took a
++        // multi-planar (video) SharedImage. Diagnoses where decoded or
++        // uploaded video frames end up (chromium-frame, Steam Frame).
++        static base::NoDestructor<base::Lock> lock;
++        static base::NoDestructor<std::set<std::string>> logged;
++        const std::string key = format.ToString() + " usage " +
++                                CreateLabelForSharedImageUsage(usage) +
++                                " gmb_type " + GmbTypeToString(gmb_type);
++        bool first;
++        {
++          base::AutoLock auto_lock(*lock);
++          first = logged->insert(key).second;
++        }
++        LOG_IF(WARNING, first)
++            << "SharedImage " << key << " -> backing factory "
++            << BackingTypeName(factory->GetBackingType()) << " ("
++            << static_cast<int>(factory->GetBackingType()) << ")";
++      }
+       return factory.get();
+     }
+   }

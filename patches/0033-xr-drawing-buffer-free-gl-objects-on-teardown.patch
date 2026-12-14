@@ -1,0 +1,122 @@
+chromium-frame 0033: WebXR: free the drawing buffer's renderbuffers and resolve framebuffer when its layer is destroyed
+
+What: XRWebGLDrawingBuffer::BeginDestruction() (called from ~XRWebGLLayer)
+now also deletes, on the layer's context and once (names reset to 0), the
+GL objects the class allocated, and has one teardown path for an open
+shared image access:
+1. resolved_framebuffer_ is deleted first. In the explicit-resolve modes
+   (0032's owned-target mode included) it is what holds the shared image's
+   texture during a frame, so deleting it drops that attachment before
+   the access ends.
+2. If the layer is destroyed between UseSharedBuffer() and
+   DoneWithSharedBuffer(), the access is then ended, once, and the image
+   is not submitted.
+3. The multisampled colour renderbuffer (explicit resolve) and the
+   depth/stencil renderbuffer (every mode with depth or stencil) are
+   deleted.
+4. After upstream's colour-buffer release (unchanged: back buffer ended
+   and dropped, recycled ones dropped, exported ones cleaned up but kept
+   alive by their mailbox holder until the compositor returns them) and
+   after 0032's block when 0032 is applied, one gl->Flush() submits the
+   deletes. This is the entry point DrawingBuffer uses after freeing its
+   own renderbuffers (and in ClearCcLayer()). Without it, a context whose
+   layer was just replaced could leave the deletes in its command buffer
+   until its next flush.
+Not covered (residual): the layer's own framebuffer (framebuffer_) belongs
+to its opaque WebGLFramebuffer and is neither deleted nor bound here. That
+object may already be deleted (its pre-finalizer, which can be skipped
+after a generation change), its GL name may since have been reused by the
+page, or the page may still hold it (layer.framebuffer). Binding the name
+could therefore detach a page framebuffer's attachment. While it lives,
+what is attached to it stays allocated and is freed when it is deleted
+(GL rule for attachments of an unbound framebuffer): the renderbuffers in
+explicit resolve, 0032's owned texture, and in the implicit-resolve and
+no-AA modes the shared image's texture of a frame that was open at
+teardown.
+Why: upstream frees none of these ("The GL resources allocated in this
+function are leaking"), so every XRWebGLLayer replaced on a live context
+(session.updateRenderState({baseLayer}) with a new layer) kept 2 x 45.6 MiB
+at 3456x1728 with 2x MSAA until the context went away. Measured on build 7
+(no 0032, explicit resolve, depth on): DRM resident 325 -> 433 -> 550 ->
+668 MB over three replacements.
+Platforms: all (no build flag). The objects and the leak do not depend on
+the platform, and the code mirrors DrawingBuffer's own teardown; a Linux
+guard would only hide an upstreamable fix. Built and tested only on Linux
+(the fork builds nothing else).
+Independent of 0032: two hunks, at the start and at the very end of
+BeginDestruction(). 0032 changes neither place (its block sits before the
+exported colour buffers' loop), so 0033 applies with or without 0032.
+Together, 0032's block runs between the two and deletes only its owned
+texture and private framebuffers.
+Diagnostics: one VLOG(1) line per teardown (--vmodule=xr_webgl_drawing_buffer=1)
+with the mode and the objects found, so a test row can tell a teardown that
+frees too little from one that never runs.
+Origin: new for chromium-frame.
+
+diff --git a/third_party/blink/renderer/platform/graphics/gpu/xr_webgl_drawing_buffer.cc b/third_party/blink/renderer/platform/graphics/gpu/xr_webgl_drawing_buffer.cc
+index adbc7e1..6ccd25b 100644
+--- a/third_party/blink/renderer/platform/graphics/gpu/xr_webgl_drawing_buffer.cc
++++ b/third_party/blink/renderer/platform/graphics/gpu/xr_webgl_drawing_buffer.cc
+@@ -156,6 +156,50 @@ XRWebGLDrawingBuffer::XRWebGLDrawingBuffer(DrawingBuffer* drawing_buffer,
+       weak_factory_(this) {}
+ 
+ void XRWebGLDrawingBuffer::BeginDestruction() {
++  // chromium-frame (patch 0033): free the GL objects this class allocated for
++  // the layer. Upstream released only the colour buffers here, so every
++  // XRWebGLLayer replaced on a live context kept its multisampled colour and
++  // depth/stencil renderbuffers (and the resolve framebuffer) until the
++  // context went away: 2 x 45.6 MiB per layer at 3456x1728 with 2x MSAA. On a
++  // lost context these calls do nothing and do no harm.
++  // --vmodule=xr_webgl_drawing_buffer=1 shows when (and whether) a replaced
++  // layer's buffer is torn down.
++  VLOG(1) << "XRWebGLDrawingBuffer::BeginDestruction size=" << size_.ToString()
++          << " mode=" << static_cast<int>(anti_aliasing_mode_)
++          << " ms_color=" << multisample_renderbuffer_
++          << " depth_stencil=" << depth_stencil_buffer_
++          << " open_access=" << !!shared_buffer_scoped_access_;
++  gpu::gles2::GLES2Interface* gl = drawing_buffer_->ContextGL();
++  // The private resolve framebuffer first: in the explicit-resolve modes
++  // (patch 0032's owned-target mode included) it holds the shared image's
++  // texture during a frame, and deleting it drops that attachment before the
++  // access ends below.
++  if (resolved_framebuffer_) {
++    gl->DeleteFramebuffers(1, &resolved_framebuffer_);
++    resolved_framebuffer_ = 0;
++  }
++  if (shared_buffer_scoped_access_) {
++    // Destroyed between UseSharedBuffer() and DoneWithSharedBuffer(): end the
++    // shared image access here, once; the image is not submitted. Without a
++    // resolve framebuffer (implicit resolve, no antialiasing) the texture is
++    // attached to |framebuffer_|, the layer's opaque WebGLFramebuffer's
++    // object: that may already be deleted, its name reused by the page, or
++    // still be held by the page, so it is not bound here and keeps the
++    // attachment until it is deleted.
++    gpu::SharedImageTexture::ScopedAccess::EndAccess(
++        std::move(shared_buffer_scoped_access_));
++    shared_buffer_texture_.reset();
++    buffer_shared_image_ = nullptr;
++  }
++  if (multisample_renderbuffer_) {
++    gl->DeleteRenderbuffers(1, &multisample_renderbuffer_);
++    multisample_renderbuffer_ = 0;
++  }
++  if (depth_stencil_buffer_) {
++    gl->DeleteRenderbuffers(1, &depth_stencil_buffer_);
++    depth_stencil_buffer_ = 0;
++  }
++
+   if (back_color_buffer_) {
+     back_color_buffer_->EndAccess();
+     back_color_buffer_ = nullptr;
+@@ -180,6 +224,11 @@ void XRWebGLDrawingBuffer::BeginDestruction() {
+     color_buffer->CleanUp();
+   }
+   exported_color_buffers_.clear();
++
++  // chromium-frame (patch 0033): submit the deletes above (and patch 0032's)
++  // now, as DrawingBuffer does after freeing its renderbuffers; a context
++  // whose layer was just replaced may issue nothing else for a while.
++  gl->Flush();
+ }
+ 
+ // TODO(bajones): The GL resources allocated in this function are leaking. Add

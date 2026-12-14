@@ -1,0 +1,34 @@
+chromium-frame 0024: WebXR: 2x MSAA on Linux arm64
+
+What: XRWebGLDrawingBuffer uses min(2, max samples) on Linux arm64, as on
+Android, instead of 4.
+Why: the Steam Frame's Adreno 750 is fill-rate bound like Android headsets.
+yellkell measured Fire Fight 2 at 19 ms of GPU per frame with 4 samples
+(over the 18.5 ms of two 108 Hz refreshes) and 15 ms with 2. 159 still
+uses 2 only on Android (third_party/blink/renderer/platform/graphics/gpu/
+xr_webgl_drawing_buffer.cc:206-212). tools/test-xr on Chromium XR 157, which
+has this, 4K video drawn in WebGL: page draw GPU time 2.95 ms/frame with
+antialias (2x) and 2.80 ms without (a 3840x1920 60 fps HEVC clip, page
+parameter aa=0); 4x was not measured.
+Origin: yellkell/frameplayer docs/webxr/patches/0013 ("xr: 2x antialiasing
+for WebXR on Linux arm64"); applies to 159 unchanged (after 0020), hunk
+regenerated.
+
+diff --git a/third_party/blink/renderer/platform/graphics/gpu/xr_webgl_drawing_buffer.cc b/third_party/blink/renderer/platform/graphics/gpu/xr_webgl_drawing_buffer.cc
+index 5ad7edd..e6e7c18 100644
+--- a/third_party/blink/renderer/platform/graphics/gpu/xr_webgl_drawing_buffer.cc
++++ b/third_party/blink/renderer/platform/graphics/gpu/xr_webgl_drawing_buffer.cc
+@@ -203,9 +203,10 @@ bool XRWebGLDrawingBuffer::Initialize(const gfx::Size& size,
+   DVLOG(2) << __func__
+            << ": anti_aliasing_mode_=" << static_cast<int>(anti_aliasing_mode_);
+ 
+-#if BUILDFLAG(IS_ANDROID)
+-  // On Android devices use a smaller number of samples to provide more breathing
+-  // room for fill-rate-bound applications.
++#if BUILDFLAG(IS_ANDROID) || (BUILDFLAG(IS_LINUX) && defined(ARCH_CPU_ARM64))
++  // On Android devices, and Linux arm64 headsets such as the Steam Frame, use a
++  // smaller number of samples to provide more breathing room for
++  // fill-rate-bound applications.
+   sample_count_ = std::min(2, max_sample_count);
+ #else
+   sample_count_ = std::min(4, max_sample_count);

@@ -1,0 +1,322 @@
+chromium-frame 0030: media: the video-frame SharedImage cache records the id of every frame written
+
+What: VideoFrameSharedImageCache (media/gfx/video_frame_shared_image_cache.
+{h,cc}) knows which video frame its SharedImage holds, for every frame, and
+only once the frame was written:
+- a lookup that misses (metadata match or a new SharedImage) clears the
+  recorded frame and notes the frame the caller was told to write;
+- the new SetWrittenVideoFrame(id, sync_token), called by the caller right
+  after it submitted the write, records that frame (and the write's sync
+  token); a call for any other frame, or with no write outstanding, leaves
+  the contents unknown;
+- UpdateSyncToken() (the end-of-read token callers pass back) never records
+  a frame; ReleaseCachedData() (expiry, provider change) forgets it;
+- kMatchedVideoFrameId is returned only for the recorded frame and only when
+  the size, format, usage, alpha type and colour space also match.
+Callers, each writing the whole image unconditionally after every lookup
+that is not kMatchedVideoFrameId, now confirm the write:
+- paint_canvas_video_renderer.cc ConvertYuvVideoFrameToRgbSharedImage (CPU
+  YUV planes cache; also XRMediaDrawingContext's through
+  CopyVideoFrameToSharedImage): after WritePixelsYUV; on
+  kMatchedVideoFrameId it skips the plane upload but still copies into the
+  caller's destination (upstream returned without the copy);
+- CopyVideoFrameYUVDataToGLTexture (WebGL, CPU-decoded frames): skips the
+  YUV->RGB conversion on kMatchedVideoFrameId, confirms after it otherwise;
+- webgl_rendering_context_base.cc
+  CopyVideoFrameTexturesToGLTextureViaIntermediateSI (texImage2D(video) of a
+  GPU frame, 0004's path): confirms after CopyVideoFrameToSharedImage (0031's
+  texSubImage2D helper does the same).
+Also in CopyVideoFrameTexturesToGLTextureViaIntermediateSI (here because this
+patch is the one that already changes that upstream function; 0004 only routes
+frames to it), Linux only: for a multi-planar frame of an opaque pixel format
+(media::IsOpaque: NV12, P010) the copy into the page's texture asks for no
+alpha operation (the destination alpha type passed on is the intermediate's
+own, premultiplied). The conversion writes alpha exactly 1 for those frames,
+so the unpremultiply it asked for before (default
+UNPACK_PREMULTIPLY_ALPHA_WEBGL = false) divided by 1.0: the output is
+bit-identical. Frames with alpha and single-plane frames are unchanged.
+Why: upstream recorded the frame only when it created the SharedImage, so
+the kMatchedVideoFrameId shortcut (which exists so that a second upload of
+the same frame skips the conversion) never fired after the first frame. A
+WebXR page that calls texImage2D(video) on every XR frame (the harness's
+`tex` variant; any engine that does not wait for requestVideoFrameCallback)
+converted the same decoded frame P010/NV12 -> RGBA once per XR frame instead
+of once per video frame: at 120 Hz with 60 fps video, 60 conversions a
+second that change nothing. At 6K 10-bit each reads 50 MB of P010 and
+writes 66 MB of RGBA, a little under half the bytes of the 2-2.5 ms per
+call that NOTES (build 2, 6K tex vs rvfc) attributes to the re-upload; the
+split is estimated from bytes, not measured.
+Same id, same pixels: VideoFrame ids come from a process-wide 64-bit counter
+starting at 1 (media/base/video_frame.cc GetNextID), every VideoFrame,
+wrapper or not, gets a new one, and a frame's pixels do not change while it
+is referenced. The page's texture is still written on every call; only the
+conversion into the cache's own image is skipped.
+Not provable from the client (accepted residual): the
+confirmation means "submitted", not "succeeded". The raster calls return
+nothing, and a write the GPU process rejects is a GL error on the raster
+context, not a context loss. Three ways a confirmed write leaves old or mixed
+contents: the transfer-buffer allocation fails before WritePixelsYUV queues
+anything; a later plane fails after earlier planes were written; the RGB
+copy of a GPU frame cannot get write access to the destination and changes
+no pixel. The cache then records the frame over those contents, and further
+uploads of that same frame reuse them until the next video frame (new id),
+the cache's expiry or a provider change; repeated hits re-arm the expiry
+timer, so while the same frame is uploaded the expiry does not end it.
+Upstream reads the same stale contents for the one call whose write failed. Context loss replaces the
+raster context provider (the cache holds a reference, so no pointer reuse),
+which recreates the image.
+Origin: new for chromium-frame; an upstream bug (the matched-metadata branch
+was added without updating the id).
+
+diff --git a/media/gfx/paint_canvas_video_renderer.cc b/media/gfx/paint_canvas_video_renderer.cc
+index 7efb311..ce1db6c 100644
+--- a/media/gfx/paint_canvas_video_renderer.cc
++++ b/media/gfx/paint_canvas_video_renderer.cc
+@@ -147,10 +147,35 @@ gpu::SyncToken ConvertYuvVideoFrameToRgbSharedImage(
+       shared_image_cache->GetOrCreateSharedImage(
+           video_frame, raster_context_provider, src_usage);
+   CHECK(src_shared_image);
++
++  // Copies the uploaded planes into the caller's destination. (A named copy
++  // of the structured binding, so the lambda captures an ordinary variable.)
++  const scoped_refptr<gpu::ClientSharedImage> planes = src_shared_image;
++  auto copy_to_dest = [&](const gpu::SyncToken& src_ready) {
++    std::unique_ptr<gpu::RasterScopedAccess> src_ri_access =
++        planes->BeginRasterAccess(ri, src_ready, /*readonly=*/true);
++    std::unique_ptr<gpu::RasterScopedAccess> dst_ri_access =
++        dest_shared_image->BeginRasterAccess(ri, dest_sync_token,
++                                             /*readonly=*/false);
++    ri->CopySharedImage(planes->mailbox(),
++                        dest_shared_image->mailbox(), 0, 0, source_rect.x(),
++                        source_rect.y(), source_rect.width(),
++                        source_rect.height());
++    gpu::RasterScopedAccess::EndAccess(std::move(dst_ri_access));
++    gpu::SyncToken done =
++        gpu::RasterScopedAccess::EndAccess(std::move(src_ri_access));
++    shared_image_cache->UpdateSyncToken(done);
++    return done;
++  };
++
+   if (status == VideoFrameSharedImageCache::Status::kMatchedVideoFrameId) {
+-    // Since the video frame id matches, no need to upload pixels or copy shared
+-    // image again.
+-    return dest_sync_token;
++    // chromium-frame: the cached planes already hold this frame, so skip the
++    // upload, but still copy into `dest_shared_image`: it is the caller's and
++    // need not be the one written last time. Upstream returned without the
++    // copy, which left a new destination unwritten; with the cache now
++    // recording every frame id this case is no longer limited to the first
++    // frame ever cached.
++    return copy_to_dest(si_sync_token);
+   }
+ 
+   const viz::SharedImageFormat si_format = src_shared_image->format();
+@@ -188,20 +213,11 @@ gpu::SyncToken ConvertYuvVideoFrameToRgbSharedImage(
+   ri->WritePixelsYUV(src_shared_image->mailbox(), yuv_pixmap);
+   gpu::SyncToken ri_sync_token =
+       gpu::RasterScopedAccess::EndAccess(std::move(ri_access));
++  // chromium-frame 0030 (review 7, 30-1): the planes now hold this frame.
++  shared_image_cache->SetWrittenVideoFrame(video_frame->unique_id(),
++                                           ri_sync_token);
+ 
+-  std::unique_ptr<gpu::RasterScopedAccess> src_ri_access =
+-      src_shared_image->BeginRasterAccess(ri, ri_sync_token, /*readonly=*/true);
+-  std::unique_ptr<gpu::RasterScopedAccess> dst_ri_access =
+-      dest_shared_image->BeginRasterAccess(ri, dest_sync_token,
+-                                           /*readonly=*/false);
+-  ri->CopySharedImage(src_shared_image->mailbox(), dest_shared_image->mailbox(),
+-                      0, 0, source_rect.x(), source_rect.y(),
+-                      source_rect.width(), source_rect.height());
+-  gpu::RasterScopedAccess::EndAccess(std::move(dst_ri_access));
+-  ri_sync_token = gpu::RasterScopedAccess::EndAccess(std::move(src_ri_access));
+-
+-  shared_image_cache->UpdateSyncToken(ri_sync_token);
+-  return ri_sync_token;
++  return copy_to_dest(ri_sync_token);
+ }
+ 
+ // Update |video_frame|'s release sync token to reflect the work done in |ri|,
+@@ -1579,9 +1595,18 @@ bool PaintCanvasVideoRenderer::CopyVideoFrameYUVDataToGLTexture(
+   // On the source Raster context, do the YUV->RGB conversion.
+   // Pass the rgb sync token here to be waited upon before performing raster
+   // tasks.
+-  gpu::SyncToken post_conversion_sync_token = CopyVideoFrameToSharedImage(
+-      raster_context_provider, video_frame, rgb_shared_image, rgb_sync_token,
+-      /*use_visible_rect=*/false, yuv_si_cache);
++  // chromium-frame: skip it when the intermediate SI already holds this frame,
++  // as the shared-image path in WebGL does.
++  gpu::SyncToken post_conversion_sync_token = rgb_sync_token;
++  if (status != VideoFrameSharedImageCache::Status::kMatchedVideoFrameId) {
++    post_conversion_sync_token = CopyVideoFrameToSharedImage(
++        raster_context_provider, video_frame, rgb_shared_image, rgb_sync_token,
++        /*use_visible_rect=*/false, yuv_si_cache);
++    // chromium-frame 0030 (review 7, 30-1): written; only now may a later
++    // upload of this frame skip the conversion.
++    rgb_si_cache->SetWrittenVideoFrame(video_frame->unique_id(),
++                                       post_conversion_sync_token);
++  }
+ 
+   // On the destination GL context, do a copy (with cropping) into the
+   // destination texture.
+diff --git a/media/gfx/video_frame_shared_image_cache.cc b/media/gfx/video_frame_shared_image_cache.cc
+index 045bbd7..992e09f 100644
+--- a/media/gfx/video_frame_shared_image_cache.cc
++++ b/media/gfx/video_frame_shared_image_cache.cc
+@@ -29,6 +29,9 @@ VideoFrameSharedImageCache::~VideoFrameSharedImageCache() {
+ void VideoFrameSharedImageCache::ReleaseCachedData() {
+   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+   cache_deleting_timer_.Stop();
++  // chromium-frame 0030: no image, no known contents.
++  video_frame_id_ = VideoFrame::ID();
++  pending_video_frame_id_ = VideoFrame::ID();
+   // Don't destroy shared image we don't own.
+   if (!shared_image_) {
+     return;
+@@ -67,16 +70,38 @@ VideoFrameSharedImageCache::GetOrCreateSharedImage(
+   cache_deleting_timer_.Reset();
+ 
+   if (shared_image_ && provider_ == raster_context_provider) {
++    // chromium-frame: both reuse cases below require the shared image to have
++    // the requested size, format, usage, alpha type and colour space. Upstream
++    // returned kMatchedVideoFrameId on the frame id alone, which would hand a
++    // caller asking for a different format the contents written for another.
++    const bool metadata_matches =
++        video_frame->coded_size() == shared_image_->size() &&
++        color_space == shared_image_->color_space() &&
++        format == shared_image_->format() && usage == shared_image_->usage() &&
++        alpha_type == shared_image_->alpha_type();
+     // Return the cached shared image if it is the same video frame.
+-    if (video_frame_id_ == video_frame->unique_id()) {
++    // chromium-frame 0030 (review 7, 30-1): `video_frame_id_` is set only
++    // once a caller confirmed that it submitted the write of that frame
++    // (SetWrittenVideoFrame), so a match means the image holds this frame.
++    if (metadata_matches && !video_frame_id_.is_null() &&
++        video_frame_id_ == video_frame->unique_id()) {
++      pending_video_frame_id_ = VideoFrame::ID();
+       return {shared_image_, sync_token_, Status::kMatchedVideoFrameId};
+     }
+     // Return the cached shared image if the video frame data matches the shared
+     // image data.
+-    if (video_frame->coded_size() == shared_image_->size() &&
+-        color_space == shared_image_->color_space() &&
+-        format == shared_image_->format() && usage == shared_image_->usage() &&
+-        alpha_type == shared_image_->alpha_type()) {
++    if (metadata_matches) {
++      // chromium-frame 0030: the caller is about to overwrite the image with
++      // this frame. Until it confirms the write (SetWrittenVideoFrame), the
++      // image holds no known frame: a caller that stops before writing, or a
++      // second lookup of this frame before the confirmation, gets a miss
++      // again, never kMatchedVideoFrameId over stale pixels. Upstream never
++      // updated the id here, so the kMatchedVideoFrameId shortcut only fired
++      // for the first frame ever cached; a second upload of the same frame
++      // (texImage2D(video) on every XR frame while the video advances at a
++      // lower rate) converted it again.
++      video_frame_id_ = VideoFrame::ID();
++      pending_video_frame_id_ = video_frame->unique_id();
+       return {shared_image_, sync_token_, Status::kMatchedSharedImageMetaData};
+     }
+   }
+@@ -94,7 +119,10 @@ VideoFrameSharedImageCache::GetOrCreateSharedImage(
+        alpha_type, usage, "VideoFrameSharedImageCache"},
+       gpu::kNullSurfaceHandle);
+   CHECK(shared_image_);
+-  video_frame_id_ = video_frame->unique_id();
++  // chromium-frame 0030: a new image holds nothing yet (upstream recorded the
++  // frame here, before any write); the caller's SetWrittenVideoFrame() does.
++  video_frame_id_ = VideoFrame::ID();
++  pending_video_frame_id_ = video_frame->unique_id();
+   sync_token_ = shared_image_->creation_sync_token();
+ 
+   return {shared_image_, sync_token_, Status::kCreatedNewSharedImage};
+@@ -107,6 +135,23 @@ void VideoFrameSharedImageCache::UpdateSyncToken(
+   cache_deleting_timer_.Reset();
+ }
+ 
++void VideoFrameSharedImageCache::SetWrittenVideoFrame(
++    VideoFrame::ID video_frame_id,
++    const gpu::SyncToken& sync_token) {
++  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
++  if (!shared_image_ || pending_video_frame_id_.is_null() ||
++      pending_video_frame_id_ != video_frame_id) {
++    // Not the write the last lookup asked for: leave the contents unknown.
++    video_frame_id_ = VideoFrame::ID();
++    pending_video_frame_id_ = VideoFrame::ID();
++    return;
++  }
++  video_frame_id_ = video_frame_id;
++  pending_video_frame_id_ = VideoFrame::ID();
++  sync_token_ = sync_token;
++  cache_deleting_timer_.Reset();
++}
++
+ VideoFrameSharedImageCache::CachedData::CachedData(
+     scoped_refptr<gpu::ClientSharedImage> shared_image,
+     const gpu::SyncToken& sync_token,
+diff --git a/media/gfx/video_frame_shared_image_cache.h b/media/gfx/video_frame_shared_image_cache.h
+index d90cb75..5da29ab 100644
+--- a/media/gfx/video_frame_shared_image_cache.h
++++ b/media/gfx/video_frame_shared_image_cache.h
+@@ -76,14 +76,33 @@ class MEDIA_EXPORT VideoFrameSharedImageCache {
+       const gpu::SharedImageUsageSet& usage);
+ 
+   // Update the `sync_token_` to wait for after performing raster/gles tasks.
++  // chromium-frame 0030: this never marks the image as holding a frame; a
++  // caller that has read the image passes its end-of-read token here.
+   void UpdateSyncToken(const gpu::SyncToken& sync_token);
+ 
++  // chromium-frame 0030 (review 7, 30-1): the caller has submitted the write
++  // of `video_frame_id`'s pixels into the shared image that the last
++  // GetOrCreateSharedImage() returned (with a status other than
++  // kMatchedVideoFrameId); `sync_token` is ordered after that write. Only
++  // from then on does a lookup of the same frame return kMatchedVideoFrameId.
++  // Ignored if `video_frame_id` is not the frame of that last lookup (another
++  // lookup came in between, or the image was released or recreated): the
++  // image then holds no known frame and the next lookup writes again.
++  void SetWrittenVideoFrame(VideoFrame::ID video_frame_id,
++                            const gpu::SyncToken& sync_token);
++
+  private:
+   scoped_refptr<viz::RasterContextProvider> provider_;
+ 
+   // Populated by GetSharedImage.
+   scoped_refptr<gpu::ClientSharedImage> shared_image_;
++  // chromium-frame 0030: the frame whose pixels `shared_image_` holds, null
++  // when unknown (just created, or a write was requested and not confirmed).
++  // Set only by SetWrittenVideoFrame().
+   VideoFrame::ID video_frame_id_;
++  // The frame a caller was told to write (the last lookup that missed), null
++  // otherwise. SetWrittenVideoFrame() promotes it to `video_frame_id_`.
++  VideoFrame::ID pending_video_frame_id_;
+   // The sync token initially generated on SharedImageInterface that can be
+   // updated through UpdateSyncToken by the client based on raster/gles usages.
+   // This allows to makes sure that on shared image destruction, we wait on
+diff --git a/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.cc b/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.cc
+index f8bcaa9..9fa3055 100644
+--- a/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.cc
++++ b/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.cc
+@@ -337,8 +337,25 @@ bool CopyVideoFrameTexturesToGLTextureViaIntermediateSI(
+     sync_token = media::PaintCanvasVideoRenderer::CopyVideoFrameToSharedImage(
+         raster_context_provider, video_frame, rgb_shared_image, rgb_sync_token,
+         /*use_visible_rect=*/false);
++    // chromium-frame 0030 (review 7, 30-1): the cached SI now holds this
++    // frame; a later upload of the same frame may skip the copy above.
++    rgb_si_cache->SetWrittenVideoFrame(video_frame->unique_id(), sync_token);
+   }
+ 
++#if BUILDFLAG(IS_LINUX)
++  // chromium-frame 0030 (review 8, 8-5): the intermediate is labelled
++  // premultiplied, so an unpremultiplied destination (the default
++  // UNPACK_PREMULTIPLY_ALPHA_WEBGL = false) made the copy divide by alpha.
++  // A multi-planar frame of an opaque format (NV12, P010: no alpha plane) is
++  // converted with alpha exactly 1 everywhere, so the divide changes nothing;
++  // request no alpha operation for it (an alpha operation keeps ANGLE's
++  // Vulkan copy off its transfer path). Frames with alpha are unchanged.
++  if (video_frame->shared_image()->format().is_multi_plane() &&
++      media::IsOpaque(video_frame->format())) {
++    dst_alpha_type = rgb_shared_image->alpha_type();
++  }
++#endif  // BUILDFLAG(IS_LINUX)
++
+   // Wait for mailbox creation on canvas context before consuming it and
+   // copying from it on the consumer context.
+   destination_gl->BindTexture(target, texture);

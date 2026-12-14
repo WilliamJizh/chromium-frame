@@ -1,0 +1,64 @@
+chromium-frame 0001: V4L2 stateful decoder: declare the coded size, bigger input buffers
+
+What: the stateful V4L2 decoder's OUTPUT (bitstream) queue is configured
+with the stream's coded size instead of 0x0; input buffers are 8 MiB above
+4K (4 MiB above 1080p, 2 MiB below, as before); a compressed frame larger
+than its input buffer fails that decode instead of CHECK-crashing the GPU
+process.
+Why: Qualcomm iris on the Steam Frame accepts VIDIOC_S_FMT with 0x0 but
+then refuses VIDIOC_REQBUFS (EINVAL), so no stream decodes at all; 8K key
+frames exceed 4 MiB.
+Origin: yellkell/frameplayer docs/webxr/patches/0014 (first hunk), same fix
+as mmis1000/chromium-webxr-steam-frame patches/0002 and saphid PR #6 (whose
+"fail instead of CHECK" idea is kept here in a smaller form).
+Ported to 159.0.8154.58: code unchanged upstream since 157; 4K threshold
+4096x2160 (yellkell) rather than 3840x2160 (saphid).
+
+diff --git a/media/gpu/v4l2/v4l2_stateful_video_decoder.cc b/media/gpu/v4l2/v4l2_stateful_video_decoder.cc
+index e6d6248..a1e30af 100644
+--- a/media/gpu/v4l2/v4l2_stateful_video_decoder.cc
++++ b/media/gpu/v4l2/v4l2_stateful_video_decoder.cc
+@@ -392,14 +392,20 @@ void V4L2StatefulVideoDecoder::Initialize(const VideoDecoderConfig& config,
+   const auto profile_as_v4l2_fourcc =
+       VideoCodecProfileToV4L2PixFmt(config.profile(), /*slice_based=*/false);
+ 
+-  // Allocate larger |OUTPUT_queue_| buffers for resolutions above 1080p.
++  // Allocate larger |OUTPUT_queue_| buffers for resolutions above 1080p, and
++  // above 4K (8K VR video at 60-100 Mbps has key frames over 4 MiB).
+   // TODO(hnt): Investigate ways to reduce this size.
+   constexpr size_t kMiB = 1024 * 1024;
+   constexpr int kFullHDNumPixels = 1920 * 1080;
++  constexpr int k4KNumPixels = 4096 * 2160;
++  const int coded_area = config.coded_size().GetArea();
+   const size_t kInputBufferInMBs =
+-      (config.coded_size().GetArea() <= kFullHDNumPixels) ? 2 : 4;
++      coded_area <= kFullHDNumPixels ? 2 : (coded_area <= k4KNumPixels ? 4 : 8);
++  // Declare the stream's coded size, not 0x0: drivers that size their session
++  // buffers from it, like Qualcomm's iris (Steam Frame), accept a 0x0
++  // VIDIOC_S_FMT but then refuse VIDIOC_REQBUFS with EINVAL.
+   const auto v4l2_format = OUTPUT_queue_->SetFormat(
+-      profile_as_v4l2_fourcc, gfx::Size(), kInputBufferInMBs * kMiB);
++      profile_as_v4l2_fourcc, config.coded_size(), kInputBufferInMBs * kMiB);
+   if (!v4l2_format) {
+     std::move(init_cb).Run(DecoderStatus::Codes::kFailedToCreateDecoder);
+     return;
+@@ -1165,8 +1171,17 @@ bool V4L2StatefulVideoDecoder::TryAndEnqueueOUTPUTQueueBuffers() {
+       CHECK_EQ(v4l2_buffer->PlanesCount(), 1u);
+       uint8_t* dst = static_cast<uint8_t*>(v4l2_buffer->GetPlaneMapping(0));
+       auto media_buffer_span = base::span(*media_buffer);
+-      CHECK_GE(v4l2_buffer->GetPlaneSize(/*plane=*/0),
+-               media_buffer_span.size());
++      // Nothing upstream bounds the size of a compressed frame, and the driver
++      // may round our buffer size down: fail this decode instead of crashing
++      // the GPU process (an 8K key frame can exceed the buffer).
++      if (v4l2_buffer->GetPlaneSize(/*plane=*/0) < media_buffer_span.size()) {
++        LOG(ERROR) << "Input buffer of " << media_buffer_span.size()
++                   << " bytes doesn't fit in an |OUTPUT_queue_| buffer of "
++                   << v4l2_buffer->GetPlaneSize(/*plane=*/0) << " bytes";
++        std::move(media_decode_cb)
++            .Run(DecoderStatus::Codes::kPlatformDecodeFailure);
++        return false;
++      }
+       UNSAFE_TODO(
+           memcpy(dst, media_buffer_span.data(), media_buffer_span.size()));
+       v4l2_buffer->SetPlaneBytesUsed(0, media_buffer_span.size());

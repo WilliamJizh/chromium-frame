@@ -1,0 +1,1079 @@
+chromium-frame 0027: GPU process seccomp-BPF with driver threads, two-phase start (desktop Linux, behind a feature)
+
+What: feature sandbox::policy::features::kGpuSandboxWithDriverThreads
+(Linux/ChromeOS feature list, disabled by default; acts on desktop Linux
+only). Experimental, off by default, not to be enabled by default without a
+design that quiesces driver threads (see Residual risk below). With it, the GPU sandbox starts in two phases instead of skipping
+seccomp-BPF because Mesa/ANGLE threads exist at InitializeSandbox().
+
+Phase 1, GpuMain() before GpuInit (no watchdog yet, no GPU driver loaded),
+PrepareSandboxLinuxBeforeDriverThreads():
+- SandboxLinux::CanPrepareSeccompBeforeDriverThreads() first checks,
+  without changing anything: sandbox type kGpu, seccomp wanted and supported
+  with TSYNC, exactly the expected threads (main + tracing), no open
+  directory (scan that tolerates concurrent closes). Otherwise: upstream
+  order, nothing touched.
+- Only then the tracing thread is stopped, and
+  SandboxLinux::PrepareSeccompBeforeDriverThreads() re-checks single thread
+  and directories with the same fail-closed scan (ScanForOpenDirectories(),
+  proceeds only on "none"; declines, never CHECKs), unblocks SIGSYS on the
+  main thread (driver threads it creates inherit the mask) and forks the
+  broker (GpuBrokerPreSandboxHook: same CommandSetForGPU() and
+  FilePermissionsForGpu() as GpuPreSandboxHook(), via
+  SandboxLinux::TryStartBrokerProcess()). A failed fork is a decline: the
+  partial broker is released, the signal mask restored, and the normal late
+  path runs. BrokerProcess::Fork()'s single-thread DCHECK holds.
+- The tracing thread is restarted exactly once: by StartSandboxLinux() after
+  the sandbox (as upstream), or by FinishSandboxLinuxPreparation() if GpuInit
+  returns before that. Not in between: RestartThreadInSandbox() releases the
+  tracing platform's deferred tasks and system-tracing connection, and a
+  second stop would drop them.
+- FinishSandboxLinuxPreparation() (after GpuInit, every return path):
+  SandboxLinux::CancelSeccompPreparationIfUnused() stops the prepared broker
+  and closes /proc if InitializeSandbox() never ran (the destructor accepts
+  that instead of CHECKing).
+
+Phase 2, StartSandboxLinux() after GL/Vulkan init:
+- If GpuInit narrowed accelerated video decode after the broker was started
+  (feature status) and the broker list depends on it (IS_LINUX &&
+  USE_V4L2_CODEC: the /dev/video-dec0 grant of 0008,
+  GpuBrokerDependsOnVideoDecode()), the prepared list is wrong:
+  SandboxLinux::DiscardSeccompPreparation() stops it and the upstream path
+  runs (single-threaded: upstream hook and broker with the final list;
+  threaded: seccomp-BPF skipped). Builds without V4L2 decode have the same
+  list either way and keep the preparation. Encode does not affect the
+  desktop list.
+- Otherwise the X11 GBM device is created now, on the main thread before the
+  sandbox, whether or not native GPU memory buffers are enabled
+  (SurfaceFactoryOzone::CanCreateNativePixmapForFormat() creates the
+  GBMSupportX11 singleton). Without that, the GPU process creates it lazily
+  after the sandbox (SharedImageFactory asks GetPlatformRuntimeProperties()
+  for supports_native_pixmaps), the broker refuses Mesa's GBM backend
+  (dri_gbm.so), and the process runs without a GBM device: no
+  OzoneImageBackingFactory, no native pixmaps, unlike the unsandboxed start.
+  Upstream pre-creates it only with --enable-native-gpu-memory-buffers, and
+  then on the ThreadPool, which starts after the sandbox. The hook is
+  GpuLibrariesPreSandboxHook() (library preload, no second broker).
+  allow_threads_during_sandbox_init is always set for a prepared start, also
+  if the process is single-threaded at that moment, so every prepared start
+  takes the inspection below and a MULTI_THREADED (TSYNC) install, never the
+  upstream single-thread path. InitializeSandbox()'s directory CHECK is
+  replaced by:
+- StartSeccompBPF(), for kGpu with threads allowed (only a prepared start),
+  right before compiling and installing the policy and after the hook: every
+  thread has SIGSYS unblocked and no directory is open (both scans fail
+  closed on any open/readdir/read error). If not: with
+  --gpu-sandbox-failures-fatal set to anything but "no", LOG(FATAL), as
+  InitializeSandbox() does for a GPU process with threads; otherwise
+  seccomp-BPF is not started (as upstream with threads, non-fatal).
+- InitializeSandbox() stops the prepared broker and clears the preparation
+  on every return without a seccomp filter (absl::Cleanup), while the
+  process is still unfiltered: a decline leaves no broker, as upstream.
+- With the feature on, StartSandboxLinux() reports sandboxed only if
+  seccomp_bpf_started(), on every path (also --disable-gpu-sandbox).
+- InitializeSandbox() CHECKs that kGpu allows threads only after phase 1.
+- Builds without seccomp-BPF (USE_SECCOMP_BPF off): the scan helpers are
+  compiled only with seccomp-BPF, like their callers; phase 1 declines.
+
+Phase 1 does nothing with --disable-gpu-sandbox or --no-sandbox (kNoSandbox),
+--disable-seccomp-filter-sandbox, without TSYNC, with gpu_sandbox_start_early,
+or where the broker list depends on GPU vendor info (ChromeOS, Chromecast
+allowlist); with the feature on, each of these declines logs a "GPU
+sandbox:" warning. Both GpuInit implementations are covered: GpuInitLegacy
+and GpuInit2 (kGpuInitOptimization) start the sandbox the same way (after
+GL/Vulkan, video options narrowed by the feature status). The version of this
+patch in build 3 excluded GpuInit2, and the field trial testing config, which
+non-official builds apply, enables GpuInitOptimization on Linux, so phase 1
+never ran there. Feature off: no change.
+
+Why (Steam Frame): at InitializeSandbox() the GPU
+process has TracingMuxer (Turnip's Perfetto), chrome:disk$0 (Mesa shader
+cache) and ANGLE-GC, so seccomp-BPF was never on; stock Flatpak Chromium 158
+is the same.
+
+Residual risk (why this is experimental, off by default, and not to be
+enabled by default without a design that quiesces driver threads): the
+driver threads keep running through phase 2, and the checks are snapshots
+that cannot hold anything still.
+- A thread's signal mask can change as soon as it has been read.
+- An fd slot can change after the walk of /proc/self/fd has visited it, and
+  that walk assumes every thread shares the process's fd table; a worker
+  with its own table is not seen.
+- TSYNC synchronises the filter onto every thread. It does not validate
+  signal masks, revoke descriptors or close directories.
+- A thread that blocks SIGSYS after its check stays alive and filtered. Only
+  when it makes a trapped syscall (a brokered open, say) does the kernel
+  deliver a fatal SIGSYS to the process.
+- A directory opened in the window stays open under the filter, which is
+  the case InitializeSandbox()'s directory CHECK exists for.
+Nothing in this code base can pause Mesa's or ANGLE's workers.
+
+Test, with an earlier version of the decode self-test (its preset
+frame-tsync, i.e. the launcher's flags plus the feature, and its --stress
+mode, which tools/test-selftest no longer has): broker child before the
+first driver thread, Seccomp 2 on every thread, no SIGSYS-blocked thread,
+no "dri_gbm.so ... Permission denied", no "GPU sandbox:" warning, the
+self-test and its stress run pass; the same with
+--gpu-sandbox-failures-fatal=yes (normal sandboxed start, no
+crash); with --disable-gpu-sandbox and with --no-sandbox: sandboxed false,
+no broker, no crash. Feature off: unchanged.
+To turn it on with the current launcher, add
+--enable-features=GpuSandboxWithDriverThreads to its flags file (the
+launcher merges it with its own feature list).
+
+
+diff --git a/content/common/gpu_pre_sandbox_hook_linux.cc b/content/common/gpu_pre_sandbox_hook_linux.cc
+index 82501ea..8c7cabc 100644
+--- a/content/common/gpu_pre_sandbox_hook_linux.cc
++++ b/content/common/gpu_pre_sandbox_hook_linux.cc
+@@ -722,6 +722,42 @@ bool LoadLibrariesForGpu(
+   return true;
+ }
+ 
++bool GpuBrokerDependsOnGpuVendor() {
++  return IsChromeOS() || UseChromecastSandboxAllowlist();
++}
++
++bool GpuBrokerDependsOnVideoDecode() {
++  // Must match FilePermissionsForGpu() and CommandSetForGPU() outside ChromeOS
++  // and the Chromecast allowlist: only the V4L2 decoder nodes (0008) depend
++  // on |accelerated_video_decode_enabled| there.
++#if BUILDFLAG(IS_LINUX) && BUILDFLAG(USE_V4L2_CODEC)
++  return true;
++#else
++  return false;
++#endif
++}
++
++bool GpuBrokerPreSandboxHook(sandbox::policy::SandboxLinux::Options options) {
++  CHECK(!GpuBrokerDependsOnGpuVendor());
++  // A failed fork is a decline (no broker), not a CHECK failure.
++  if (!sandbox::policy::SandboxLinux::GetInstance()->TryStartBrokerProcess(
++          CommandSetForGPU(options), FilePermissionsForGpu(options),
++          options)) {
++    return false;
++  }
++  errno = 0;
++  return true;
++}
++
++bool GpuLibrariesPreSandboxHook(
++    sandbox::policy::SandboxLinux::Options options) {
++  if (!LoadLibrariesForGpu(options)) {
++    return false;
++  }
++  errno = 0;
++  return true;
++}
++
+ bool GpuPreSandboxHook(sandbox::policy::SandboxLinux::Options options) {
+   sandbox::policy::SandboxLinux::GetInstance()->StartBrokerProcess(
+       CommandSetForGPU(options), FilePermissionsForGpu(options), options);
+diff --git a/content/common/gpu_pre_sandbox_hook_linux.h b/content/common/gpu_pre_sandbox_hook_linux.h
+index 764a550..5413e7a 100644
+--- a/content/common/gpu_pre_sandbox_hook_linux.h
++++ b/content/common/gpu_pre_sandbox_hook_linux.h
+@@ -19,6 +19,30 @@ namespace content {
+ // require general GPU usage.
+ bool GpuPreSandboxHook(sandbox::policy::SandboxLinux::Options options);
+ 
++// chromium-frame 0027 (features::kGpuSandboxWithDriverThreads): the two halves
++// of GpuPreSandboxHook() for a GPU process whose sandbox starts in two phases.
++// GpuBrokerPreSandboxHook() starts the broker (returns false, leaving no
++// broker, if the fork fails); it is run by
++// SandboxLinux::PrepareSeccompBeforeDriverThreads() while the process is
++// single-threaded, before GPU drivers are loaded. GpuLibrariesPreSandboxHook()
++// is the hook for the later SandboxLinux::InitializeSandbox(): everything
++// GpuPreSandboxHook() does except starting the broker.
++bool GpuBrokerPreSandboxHook(sandbox::policy::SandboxLinux::Options options);
++bool GpuLibrariesPreSandboxHook(sandbox::policy::SandboxLinux::Options options);
++
++// True if CommandSetForGPU() or FilePermissionsForGpu() depend on the GPU
++// vendor options (ChromeOS, the Chromecast allowlist). There the broker can
++// only be started once GPU info is known, so not before driver
++// initialization. On desktop Linux they depend only on
++// |accelerated_video_decode_enabled|.
++bool GpuBrokerDependsOnGpuVendor();
++
++// True if, outside the cases above, the broker permission list depends on
++// |accelerated_video_decode_enabled| (builds with V4L2 decode, 0008). Only
++// then does a change of that option after the broker started make the
++// prepared broker's list stale.
++bool GpuBrokerDependsOnVideoDecode();
++
+ // These functions can be used by other pre-sandbox hooks that need GPU access
+ // in addition to their other permissions.
+ 
+diff --git a/content/gpu/gpu_main.cc b/content/gpu/gpu_main.cc
+index 3448a2c..9b3d84b 100644
+--- a/content/gpu/gpu_main.cc
++++ b/content/gpu/gpu_main.cc
+@@ -127,10 +127,17 @@
+ #if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
+ #include "content/child/sandboxed_process_thread_type_handler.h"
+ #include "content/common/gpu_pre_sandbox_hook_linux.h"
++#include "sandbox/policy/features.h"
+ #include "sandbox/policy/linux/sandbox_linux.h"
+ #include "sandbox/policy/sandbox_type.h"
+ #endif
+ 
++#if BUILDFLAG(IS_LINUX) && BUILDFLAG(IS_OZONE)
++#include "components/viz/common/resources/shared_image_format.h"
++#include "ui/ozone/public/ozone_platform.h"
++#include "ui/ozone/public/surface_factory_ozone.h"
++#endif
++
+ #if BUILDFLAG(IS_MAC)
+ #include "base/message_loop/message_pump_apple.h"
+ #include "components/metal_util/device_removal.h"
+@@ -149,6 +156,10 @@ namespace {
+ bool StartSandboxLinux(gpu::GpuWatchdogThread*,
+                        const gpu::GPUInfo*,
+                        const gpu::GpuPreferences&);
++#if BUILDFLAG(IS_LINUX)
++void PrepareSandboxLinuxBeforeDriverThreads(const gpu::GpuPreferences&);
++void FinishSandboxLinuxPreparation();
++#endif
+ #elif BUILDFLAG(IS_ANDROID)
+ bool StartSandboxAndroid(gpu::GpuWatchdogThread*);
+ #if BUILDFLAG(USE_SECCOMP_BPF)
+@@ -417,8 +428,21 @@ int GpuMain(MainFunctionParams parameters) {
+   // exits early, the browser process will never detect it.  For this reason we
+   // defer tearing down the GPU process until receiving the initialization
+   // message from the browser (through mojom::VizMain::CreateGpuService()).
++#if BUILDFLAG(IS_LINUX)
++  // chromium-frame 0027: with features::kGpuSandboxWithDriverThreads, the
++  // single-threaded half of the GPU sandbox start runs here, before
++  // InitializeAndStartSandbox() starts the watchdog and GPU drivers start
++  // their threads.
++  PrepareSandboxLinuxBeforeDriverThreads(gpu_preferences);
++#endif
++
+   const bool init_success = gpu_init->InitializeAndStartSandbox(
+       const_cast<base::CommandLine*>(&command_line), gpu_preferences);
++#if BUILDFLAG(IS_LINUX)
++  // chromium-frame 0027: undo the first phase if GpuInit returned before
++  // StartSandboxLinux() (no-op otherwise).
++  FinishSandboxLinuxPreparation();
++#endif
+ #if BUILDFLAG(IS_CHROMEOS)
+   LOG(WARNING) << "gpu initialization completed init_success:" << init_success;
+ #endif
+@@ -528,6 +552,129 @@ int GpuMain(MainFunctionParams parameters) {
+ 
+ namespace {
+ 
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
++// chromium-frame 0027 (features::kGpuSandboxWithDriverThreads): state shared
++// by the two phases of the GPU sandbox start (only set on desktop Linux).
++bool g_trace_thread_stopped_before_drivers = false;
++#endif
++
++#if BUILDFLAG(IS_LINUX)
++// Whether the prepared broker's file list includes the V4L2 decoder node
++// (0008); the only option the desktop broker list depends on.
++bool g_broker_video_decode_enabled = false;
++
++bool GpuSandboxWithDriverThreadsEnabled() {
++  return base::FeatureList::IsEnabled(
++      sandbox::policy::features::kGpuSandboxWithDriverThreads);
++}
++
++base::Thread* GetTraceThread() {
++  return tracing::IsTracingInitialized()
++             ? tracing::PerfettoTracedProcess::GetTraceThread()
++             : nullptr;
++}
++
++// First phase: runs on the main thread before GpuInit, i.e. before the
++// watchdog thread exists and before any GPU driver is loaded. Starts the
++// broker while the process is single-threaded
++// (SandboxLinux::PrepareSeccompBeforeDriverThreads()); StartSandboxLinux()
++// does the rest. Does nothing (upstream order) unless the feature is on, this
++// is a kGpu sandbox that wants seccomp-BPF, the kernel supports TSYNC, the
++// sandbox does not start early anyway, the broker's file list does not
++// depend on GPU info, the only other thread is the tracing thread and no
++// directory is open. Both GpuInit implementations (GpuInitLegacy and
++// GpuInit2, features::kGpuInitOptimization, which the field trial testing
++// config enables on Linux in non-official builds) start the sandbox the
++// same way: after GL/Vulkan, with the video options as narrowed by the GPU
++// feature status, which StartSandboxLinux() compares with the prepared
++// broker.
++void PrepareSandboxLinuxBeforeDriverThreads(
++    const gpu::GpuPreferences& gpu_prefs) {
++  if (!GpuSandboxWithDriverThreadsEnabled()) {
++    return;
++  }
++  if (gpu_prefs.gpu_sandbox_start_early || GpuBrokerDependsOnGpuVendor()) {
++    LOG(WARNING) << "GPU sandbox: early sandbox start or vendor-dependent "
++                    "broker list; keeping the upstream sandbox start.";
++    return;
++  }
++  const sandbox::mojom::Sandbox sandbox_type =
++      sandbox::policy::SandboxTypeFromCommandLine(
++          *base::CommandLine::ForCurrentProcess());
++  sandbox::policy::SandboxLinux* sandbox_linux =
++      sandbox::policy::SandboxLinux::GetInstance();
++  base::Thread* trace_thread = GetTraceThread();
++  const bool trace_running = trace_thread && trace_thread->IsRunning();
++  // Everything that can decline is checked before the tracing thread is
++  // touched.
++  if (!sandbox_linux->CanPrepareSeccompBeforeDriverThreads(
++          sandbox_type, trace_running ? 2 : 1)) {
++    return;
++  }
++
++  // The tracing thread stays stopped until it is restarted exactly once:
++  // after the sandbox by StartSandboxLinux() as upstream does, or by
++  // FinishSandboxLinuxPreparation() if GPU initialization ends before that.
++  // It is not restarted in between: RestartThreadInSandbox() releases the
++  // tracing platform's deferred tasks and system-tracing connection onto the
++  // new thread, and a second stop would drop them.
++  if (trace_running) {
++    sandbox_linux->StopThread(trace_thread);
++    g_trace_thread_stopped_before_drivers = true;
++  }
++
++  sandbox::policy::SandboxLinux::Options options;
++  options.accelerated_video_decode_enabled =
++      !gpu_prefs.disable_accelerated_video_decode;
++  options.accelerated_video_encode_enabled =
++      !gpu_prefs.disable_accelerated_video_encode;
++  // Declines (nothing started) if a thread or a directory appeared within
++  // the last microseconds, a scan fails or the broker fork fails; the
++  // tracing thread is then restarted as described above.
++  if (sandbox_linux->PrepareSeccompBeforeDriverThreads(
++          sandbox_type, base::BindOnce(GpuBrokerPreSandboxHook), options)) {
++    g_broker_video_decode_enabled = options.accelerated_video_decode_enabled;
++  }
++}
++
++// After GpuInit returned: if StartSandboxLinux() never ran (initialization
++// failed before the sandbox), undo the first phase: stop the prepared broker,
++// close /proc, restart the tracing thread.
++void FinishSandboxLinuxPreparation() {
++  sandbox::policy::SandboxLinux::GetInstance()
++      ->CancelSeccompPreparationIfUnused();
++  if (g_trace_thread_stopped_before_drivers) {
++    g_trace_thread_stopped_before_drivers = false;
++    if (GetTraceThread()) {
++      tracing::PerfettoTracedProcess::Get().RestartThreadInSandbox();
++    }
++  }
++}
++
++// Creates the X11 GBM device (GBMSupportX11) now, on the main thread and
++// before the sandbox, whatever enable_native_gpu_memory_buffers says: the
++// GPU process reaches the singleton lazily after the sandbox even without
++// that switch (SharedImageFactory asks GetPlatformRuntimeProperties() for
++// supports_native_pixmaps, and the X11 surface factory's pixmap queries,
++// allocations and imports all go through it), and there the broker refuses
++// Mesa's GBM backend (/usr/lib/gbm/dri_gbm.so): no GBM device, so no
++// OzoneImageBackingFactory and no native pixmaps, unlike the unsandboxed
++// start, where the lazy load succeeds. Upstream only pre-creates it with
++// the switch, posted to the ThreadPool, which starts after the sandbox
++// (ozone_platform_x11.cc InitializeGPU()). The X11 surface factory's format
++// query creates the singleton; on other Ozone platforms it is a plain query.
++void PrecreateNativePixmapSupport() {
++#if BUILDFLAG(IS_OZONE)
++  ui::SurfaceFactoryOzone* factory =
++      ui::OzonePlatform::GetInstance()->GetSurfaceFactoryOzone();
++  if (factory) {
++    std::ignore = factory->CanCreateNativePixmapForFormat(
++        viz::SinglePlaneFormat::kRGBA_8888);
++  }
++#endif  // BUILDFLAG(IS_OZONE)
++}
++#endif  // BUILDFLAG(IS_LINUX)
++
+ #if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
+ bool StartSandboxLinux(gpu::GpuWatchdogThread* watchdog_thread,
+                        const gpu::GPUInfo* gpu_info,
+@@ -544,7 +691,9 @@ bool StartSandboxLinux(gpu::GpuWatchdogThread* watchdog_thread,
+       tracing::IsTracingInitialized()
+           ? tracing::PerfettoTracedProcess::GetTraceThread()
+           : nullptr;
+-  if (trace_thread) {
++  // chromium-frame 0027: PrepareSandboxLinuxBeforeDriverThreads() may have
++  // stopped it already; it is restarted (once) below either way.
++  if (trace_thread && !g_trace_thread_stopped_before_drivers) {
+     sandbox::policy::SandboxLinux::GetInstance()->StopThread(trace_thread);
+   }
+ 
+@@ -576,6 +725,55 @@ bool StartSandboxLinux(gpu::GpuWatchdogThread* watchdog_thread,
+   sandbox_options.accelerated_video_encode_enabled =
+       !gpu_prefs.disable_accelerated_video_encode;
+ 
++  const sandbox::mojom::Sandbox sandbox_type =
++      sandbox::policy::SandboxTypeFromCommandLine(
++          *base::CommandLine::ForCurrentProcess());
++  sandbox::policy::SandboxLinux* sandbox_linux =
++      sandbox::policy::SandboxLinux::GetInstance();
++  sandbox::policy::SandboxLinux::PreSandboxHook pre_sandbox_hook =
++      base::BindOnce(GpuPreSandboxHook);
++
++#if BUILDFLAG(IS_LINUX)
++  // chromium-frame 0027, second phase. GL/Vulkan initialization ran before
++  // this point (gpu_sandbox_start_early is false on desktop Linux) and
++  // Mesa/ANGLE may have left threads running (Turnip's Perfetto muxer and
++  // shader disk cache queue, ANGLE's Vulkan garbage-collection thread);
++  // InitializeSandbox() would then skip seccomp-BPF. If the first phase ran,
++  // the broker is already running and the open-directory check was done while
++  // single-threaded, so the GPU policy can be installed on every thread with
++  // TSYNC. StartSeccompBPF() checks right before the install, after the
++  // library preload in the hook, that every thread accepts SIGSYS and no
++  // directory is open, and otherwise does not start seccomp-BPF (as
++  // upstream does with threads; reported as not sandboxed).
++  if (sandbox_linux->prepared_before_driver_threads()) {
++    if (GpuBrokerDependsOnVideoDecode() &&
++        sandbox_options.accelerated_video_decode_enabled !=
++            g_broker_video_decode_enabled) {
++      // GpuInit narrowed accelerated video decode from the GPU feature status
++      // after the broker was started with the /dev/video-dec0 grant (0008).
++      // Stop that broker; the upstream hook starts one with the final list
++      // if the process is single-threaded, otherwise seccomp-BPF is skipped.
++      // Builds without V4L2 decode have the same list either way and keep
++      // the prepared broker.
++      LOG(WARNING) << "GPU sandbox: video decode setting changed during GPU "
++                      "initialization; using the upstream sandbox start.";
++      sandbox_linux->DiscardSeccompPreparation();
++    } else {
++      pre_sandbox_hook = base::BindOnce(GpuLibrariesPreSandboxHook);
++      PrecreateNativePixmapSupport();
++      // Also when single-threaded now: every prepared start takes the
++      // fallible inspection in StartSeccompBPF() and a TSYNC install, never
++      // the upstream single-threaded path (whose open-directory check is a
++      // CHECK and which installs on the calling thread only).
++      CHECK(sandbox_type == sandbox::mojom::Sandbox::kGpu);
++      sandbox_options.allow_threads_during_sandbox_init = true;
++      // Done single-threaded in the first phase; StartSeccompBPF() scans
++      // again right before the install.
++      sandbox_options.check_for_open_directories = false;
++    }
++  }
++#endif  // BUILDFLAG(IS_LINUX)
++
+ #if BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_LINUX)
+   // Video decoding of many video streams can use thousands of FDs as well as
+   // Exo clients.
+@@ -590,10 +788,16 @@ bool StartSandboxLinux(gpu::GpuWatchdogThread* watchdog_thread,
+   base::IncreaseFdLimitTo(new_max_fds);
+ #endif
+ 
+-  bool res = sandbox::policy::SandboxLinux::GetInstance()->InitializeSandbox(
+-      sandbox::policy::SandboxTypeFromCommandLine(
+-          *base::CommandLine::ForCurrentProcess()),
+-      base::BindOnce(GpuPreSandboxHook), sandbox_options);
++  bool res = sandbox_linux->InitializeSandbox(
++      sandbox_type, std::move(pre_sandbox_hook), sandbox_options);
++#if BUILDFLAG(IS_LINUX)
++  if (GpuSandboxWithDriverThreadsEnabled()) {
++    // With the feature, report "sandboxed" only if the seccomp-BPF filter is
++    // really on, whichever path ran (upstream reports true for a
++    // single-threaded kNoSandbox start, e.g. --disable-gpu-sandbox).
++    res = res && sandbox_linux->seccomp_bpf_started();
++  }
++#endif  // BUILDFLAG(IS_LINUX)
+ 
+   if (watchdog_thread) {
+     watchdog_thread->Start();
+@@ -602,6 +806,7 @@ bool StartSandboxLinux(gpu::GpuWatchdogThread* watchdog_thread,
+   if (trace_thread) {
+     tracing::PerfettoTracedProcess::Get().RestartThreadInSandbox();
+   }
++  g_trace_thread_stopped_before_drivers = false;
+ 
+   return res;
+ }
+diff --git a/sandbox/policy/features.cc b/sandbox/policy/features.cc
+index 7fcf598..9cf865a 100644
+--- a/sandbox/policy/features.cc
++++ b/sandbox/policy/features.cc
+@@ -34,6 +34,16 @@ BASE_FEATURE(kNetworkServiceSyscallFilter, base::FEATURE_ENABLED_BY_DEFAULT);
+ BASE_FEATURE(kNetworkServiceFileAllowlist, base::FEATURE_ENABLED_BY_DEFAULT);
+ BASE_FEATURE(kOnDeviceModelExecutionMultiThreadedSandbox,
+              base::FEATURE_ENABLED_BY_DEFAULT);
++// Mesa (Turnip: Perfetto muxer, shader disk cache) and ANGLE's Vulkan backend
++// (garbage-collection thread) start threads during GL/Vulkan initialization,
++// which on desktop Linux runs before the GPU sandbox. Without this feature
++// SandboxLinux::InitializeSandbox() then skips seccomp-BPF for the whole GPU
++// process. With it (desktop Linux only), the GPU sandbox starts in two
++// phases: before driver initialization, while single-threaded, the broker is
++// forked and the open-directory check runs; after it, the GPU process'
++// seccomp-BPF policy is installed with TSYNC on all threads, if they all
++// accept SIGSYS and no directory is open. Off by default until tested.
++BASE_FEATURE(kGpuSandboxWithDriverThreads, base::FEATURE_DISABLED_BY_DEFAULT);
+ #endif  // BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
+ #endif  // !BUILDFLAG(IS_MAC) && !BUILDFLAG(IS_FUCHSIA)
+ 
+diff --git a/sandbox/policy/features.h b/sandbox/policy/features.h
+index edcc75f..ab98032 100644
+--- a/sandbox/policy/features.h
++++ b/sandbox/policy/features.h
+@@ -25,6 +25,10 @@ SANDBOX_POLICY_EXPORT BASE_DECLARE_FEATURE(kNetworkServiceFileAllowlist);
+ // such issues are found.
+ SANDBOX_POLICY_EXPORT BASE_DECLARE_FEATURE(
+     kOnDeviceModelExecutionMultiThreadedSandbox);
++// Lets the GPU process start its seccomp-BPF sandbox although GPU driver
++// threads already run (applied to every thread with TSYNC) instead of
++// skipping seccomp-BPF. Desktop Linux only.
++SANDBOX_POLICY_EXPORT BASE_DECLARE_FEATURE(kGpuSandboxWithDriverThreads);
+ #endif  // BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
+ 
+ #endif
+diff --git a/sandbox/policy/linux/sandbox_linux.cc b/sandbox/policy/linux/sandbox_linux.cc
+index 12f64e9..cfa6756 100644
+--- a/sandbox/policy/linux/sandbox_linux.cc
++++ b/sandbox/policy/linux/sandbox_linux.cc
+@@ -5,7 +5,10 @@
+ #include "sandbox/policy/linux/sandbox_linux.h"
+ 
+ #include <dirent.h>
++#include <errno.h>
+ #include <fcntl.h>
++#include <pthread.h>
++#include <signal.h>
+ #include <stdint.h>
+ #include <sys/resource.h>
+ #include <sys/stat.h>
+@@ -16,6 +19,8 @@
+ #include <limits>
+ #include <memory>
+ #include <string>
++#include <string_view>
++#include <tuple>
+ #include <vector>
+ 
+ #include "base/byte_size.h"
+@@ -137,6 +142,172 @@ bool UpdateProcessTypeAndEnableSandbox(
+       base::ScopedFD());
+ }
+ 
++#if BUILDFLAG(USE_SECCOMP_BPF)
++// chromium-frame 0027 helpers (only used where seccomp-BPF is built). All
++// return a "not clean" result on any error, so that an incomplete scan never
++// authorises seccomp-BPF with TSYNC.
++using ScopedDir = std::unique_ptr<DIR, decltype(&closedir)>;
++
++ScopedDir OpenProcDir(int proc_fd, const char* path, int* dir_fd) {
++  base::ScopedFD fd(
++      HANDLE_EINTR(openat(proc_fd, path, O_DIRECTORY | O_RDONLY | O_CLOEXEC)));
++  if (!fd.is_valid()) {
++    PLOG(WARNING) << "GPU sandbox: open " << path;
++    return ScopedDir(nullptr, &closedir);
++  }
++  DIR* dir = fdopendir(fd.get());
++  if (!dir) {
++    PLOG(WARNING) << "GPU sandbox: fdopendir " << path;
++    return ScopedDir(nullptr, &closedir);  // |fd| still owns the descriptor.
++  }
++  if (dir_fd) {
++    *dir_fd = fd.get();
++  }
++  std::ignore = fd.release();  // Owned by |dir| now.
++  return ScopedDir(dir, &closedir);
++}
++
++// Calls |visit| with every numeric entry of |dir|. Returns false if readdir()
++// fails or |visit| returns false.
++template <typename Visit>
++bool ForEachNumericEntry(DIR* dir, Visit visit) {
++  for (;;) {
++    errno = 0;
++    struct dirent* de = readdir(dir);
++    if (!de) {
++      if (errno != 0) {
++        PLOG(WARNING) << "GPU sandbox: readdir";
++        return false;
++      }
++      return true;
++    }
++    int number;
++    if (!base::StringToInt(de->d_name, &number)) {
++      continue;  // "." and ".."
++    }
++    if (!visit(number)) {
++      return false;
++    }
++  }
++}
++
++// Number of threads of this process, -1 on error.
++int CountThreads(int proc_fd) {
++  ScopedDir tasks = OpenProcDir(proc_fd, "self/task/", nullptr);
++  if (!tasks) {
++    return -1;
++  }
++  int threads = 0;
++  if (!ForEachNumericEntry(tasks.get(), [&](int) {
++        ++threads;
++        return true;
++      })) {
++    return -1;
++  }
++  return threads;
++}
++
++enum class DirectoryScan { kNone, kFound, kError };
++
++// Like ProcUtil::HasOpenDirectory(), but usable while other threads open and
++// close descriptors: a descriptor closed during the scan is skipped (EBADF)
++// instead of being fatal, and errors are reported as kError.
++DirectoryScan ScanForOpenDirectories(int proc_fd) {
++  int self_fd_dir = -1;
++  ScopedDir fds = OpenProcDir(proc_fd, "self/fd/", &self_fd_dir);
++  if (!fds) {
++    return DirectoryScan::kError;
++  }
++  bool found = false;
++  const bool complete = ForEachNumericEntry(fds.get(), [&](int fd) {
++    if (fd == proc_fd || fd == self_fd_dir) {
++      return true;
++    }
++    struct stat st;
++    if (fstat(fd, &st) != 0) {
++      if (errno == EBADF) {
++        return true;  // Closed since readdir().
++      }
++      PLOG(WARNING) << "GPU sandbox: fstat(" << fd << ")";
++      return false;
++    }
++    if (S_ISDIR(st.st_mode)) {
++      LOG(WARNING) << "GPU sandbox: descriptor " << fd << " is a directory.";
++      found = true;
++      return false;
++    }
++    return true;
++  });
++  if (found) {
++    return DirectoryScan::kFound;
++  }
++  return complete ? DirectoryScan::kNone : DirectoryScan::kError;
++}
++
++// True if no thread of this process blocks SIGSYS. False if one does or if
++// any mask cannot be read (except for threads that exited meanwhile).
++bool AllThreadsAcceptSigsys(int proc_fd) {
++  ScopedDir tasks = OpenProcDir(proc_fd, "self/task/", nullptr);
++  if (!tasks) {
++    return false;
++  }
++  return ForEachNumericEntry(tasks.get(), [&](int tid) {
++    const std::string path =
++        "self/task/" + base::NumberToString(tid) + "/status";
++    base::ScopedFD status_fd(
++        HANDLE_EINTR(openat(proc_fd, path.c_str(), O_RDONLY | O_CLOEXEC)));
++    if (!status_fd.is_valid()) {
++      if (errno == ENOENT || errno == ESRCH) {
++        return true;  // The thread exited.
++      }
++      PLOG(WARNING) << "GPU sandbox: cannot read " << path;
++      return false;
++    }
++    std::string status;
++    char buf[1024];
++    ssize_t n;
++    while ((n = HANDLE_EINTR(read(status_fd.get(), buf, sizeof(buf)))) > 0) {
++      status.append(buf, static_cast<size_t>(n));
++    }
++    if (n < 0) {
++      if (errno == ESRCH) {
++        return true;  // The thread exited.
++      }
++      PLOG(WARNING) << "GPU sandbox: cannot read " << path;
++      return false;
++    }
++    constexpr std::string_view kSigBlk = "\nSigBlk:\t";
++    const size_t start = status.find(kSigBlk);
++    const size_t value =
++        start == std::string::npos ? start : start + kSigBlk.size();
++    const size_t end =
++        value == std::string::npos ? value : status.find('\n', value);
++    uint64_t blocked;
++    if (end == std::string::npos ||
++        !base::HexStringToUInt64(
++            std::string_view(status).substr(value, end - value), &blocked)) {
++      LOG(WARNING) << "GPU sandbox: no signal mask for thread " << tid;
++      return false;
++    }
++    if (blocked & (uint64_t{1} << (SIGSYS - 1))) {
++      LOG(WARNING) << "GPU sandbox: thread " << tid << " blocks SIGSYS.";
++      return false;
++    }
++    return true;
++  });
++}
++
++// --gpu-sandbox-failures-fatal as InitializeSandbox() reads it for a GPU
++// process with threads: present with any value other than "no".
++bool GpuSandboxFailuresFatal() {
++  const base::CommandLine* command_line =
++      base::CommandLine::ForCurrentProcess();
++  return command_line->HasSwitch(switches::kGpuSandboxFailuresFatal) &&
++         command_line->GetSwitchValueASCII(
++             switches::kGpuSandboxFailuresFatal) != "no";
++}
++#endif  // BUILDFLAG(USE_SECCOMP_BPF)
++
+ }  // namespace
+ 
+ SandboxLinux::SandboxLinux()
+@@ -161,7 +332,7 @@ SandboxLinux::SandboxLinux()
+ 
+ SandboxLinux::~SandboxLinux() {
+   if (pre_initialized_) {
+-    CHECK(initialize_sandbox_ran_);
++    CHECK(initialize_sandbox_ran_ || seccomp_preparation_cancelled_);
+   }
+ }
+ 
+@@ -305,12 +476,40 @@ bool SandboxLinux::StartSeccompBPF(sandbox::mojom::Sandbox sandbox_type,
+   if (hook)
+     CHECK(std::move(hook).Run(options));
+ 
++  // chromium-frame 0027: a kGpu start that allows threads was prepared by
++  // PrepareSeccompBeforeDriverThreads() (InitializeSandbox() CHECKs that).
++  // It always ends with the inspection below and a TSYNC install, also when
++  // the process happens to be single-threaded now: the hook (library
++  // preload) and the GBM device may start threads or keep descriptors.
++  const bool prepared_gpu_start =
++      options.allow_threads_during_sandbox_init &&
++      sandbox_type == sandbox::mojom::Sandbox::kGpu;
++
+   // If we allow threads *and* have multiple threads, try to use TSYNC.
+   SandboxBPF::SeccompLevel seccomp_level =
+-      options.allow_threads_during_sandbox_init && !IsSingleThreaded()
++      prepared_gpu_start ||
++              (options.allow_threads_during_sandbox_init && !IsSingleThreaded())
+           ? SandboxBPF::SeccompLevel::MULTI_THREADED
+           : SandboxBPF::SeccompLevel::SINGLE_THREADED;
+ 
++  // chromium-frame 0027: the last check before the filter is installed on
++  // all threads, after the pre-sandbox hook: every thread accepts SIGSYS and
++  // no directory is open. If not, or if the check cannot complete,
++  // seccomp-BPF is not started (the upstream result for a GPU process with
++  // threads, non-fatal unless --gpu-sandbox-failures-fatal), and
++  // InitializeSandbox() stops the prepared broker. Threads keep running
++  // until the install: this does not close the window (see the 0027 notes).
++  if (prepared_gpu_start &&
++      (!AllThreadsAcceptSigsys(proc_fd_) ||
++       ScanForOpenDirectories(proc_fd_) != DirectoryScan::kNone)) {
++    if (GpuSandboxFailuresFatal()) {
++      LOG(FATAL) << "GPU sandbox: final inspection failed and "
++                 << switches::kGpuSandboxFailuresFatal << " is set.";
++    }
++    LOG(WARNING) << "GPU sandbox: seccomp-BPF not started.";
++    return false;
++  }
++
+   // If the kernel supports the sandbox, and if the command line says we
+   // should enable it, enable it or die.
+   std::unique_ptr<BPFBasePolicy> policy =
+@@ -330,7 +529,18 @@ bool SandboxLinux::InitializeSandbox(sandbox::mojom::Sandbox sandbox_type,
+                                      SandboxLinux::PreSandboxHook hook,
+                                      const Options& options) {
+   DCHECK(!initialize_sandbox_ran_);
++  // chromium-frame 0027: /proc was closed by CancelSeccompPreparationIfUnused().
++  CHECK(!seccomp_preparation_cancelled_);
+   initialize_sandbox_ran_ = true;
++  // chromium-frame 0027: a prepared broker only serves a filter installed by
++  // this call. On every return without one, stop it while the process is
++  // still unfiltered (upstream has no broker when it skips seccomp-BPF).
++  absl::Cleanup stop_unused_prepared_broker = [this] {
++    if (prepared_before_driver_threads_ && !seccomp_bpf_started_) {
++      StopBrokerProcess();
++      prepared_before_driver_threads_ = false;
++    }
++  };
+ 
+   base::CommandLine* command_line = base::CommandLine::ForCurrentProcess();
+   const std::string process_type =
+@@ -347,9 +557,17 @@ bool SandboxLinux::InitializeSandbox(sandbox::mojom::Sandbox sandbox_type,
+   const bool has_threads = !IsSingleThreaded();
+ 
+   // The `options.allow_threads_during_sandbox_init` option is only used for
+-  // the on-device model execution process.
++  // the on-device model execution process and, behind
++  // features::kGpuSandboxWithDriverThreads, the GPU process.
+   DCHECK(sandbox_type == sandbox::mojom::Sandbox::kOnDeviceModelExecution ||
++         sandbox_type == sandbox::mojom::Sandbox::kGpu ||
+          !options.allow_threads_during_sandbox_init);
++  // chromium-frame 0027: the GPU process may allow threads only after
++  // PrepareSeccompBeforeDriverThreads() forked its broker and checked for
++  // open directories while it was single-threaded.
++  CHECK(sandbox_type != sandbox::mojom::Sandbox::kGpu ||
++        !options.allow_threads_during_sandbox_init ||
++        prepared_before_driver_threads_);
+   if (has_threads && !options.allow_threads_during_sandbox_init) {
+     std::string error_message =
+         "InitializeSandbox() called with multiple threads in process " +
+@@ -459,6 +677,140 @@ bool SandboxLinux::InitializeSandbox(sandbox::mojom::Sandbox sandbox_type,
+   return StartSeccompBPF(sandbox_type, std::move(hook), options);
+ }
+ 
++bool SandboxLinux::CanPrepareSeccompBeforeDriverThreads(
++    sandbox::mojom::Sandbox sandbox_type,
++    int expected_threads) {
++  CHECK(!initialize_sandbox_ran_);
++  // Each decline is logged: the caller only asks with the feature on, and a
++  // silent decline looks like a missing feature in test logs.
++  if (prepared_before_driver_threads_ || seccomp_preparation_cancelled_ ||
++      broker_process_) {
++    LOG(WARNING) << "GPU sandbox: already prepared, cancelled or a broker is "
++                    "running; keeping the upstream sandbox start.";
++    return false;
++  }
++  if (sandbox_type != sandbox::mojom::Sandbox::kGpu) {
++    LOG(WARNING) << "GPU sandbox: sandbox type "
++                 << static_cast<int>(sandbox_type)
++                 << " is not the GPU sandbox, nothing to prepare.";
++    return false;
++  }
++#if !BUILDFLAG(USE_SECCOMP_BPF)
++  LOG(WARNING) << "GPU sandbox: built without seccomp-BPF, nothing to "
++                  "prepare.";
++  return false;
++#else
++  if (!pre_initialized_) {
++    PreinitializeSandbox();
++    preinitialized_for_seccomp_preparation_ = true;
++  }
++  if (!SandboxSeccompBPF::IsSeccompBPFDesired() || !seccomp_bpf_supported() ||
++      !seccomp_bpf_with_tsync_supported()) {
++    LOG(WARNING) << "GPU sandbox: seccomp-BPF with TSYNC not desired or not "
++                    "supported; keeping the upstream sandbox start.";
++    return false;
++  }
++  const int threads = CountThreads(proc_fd_);
++  if (threads != expected_threads) {
++    LOG(WARNING) << "GPU sandbox: " << threads << " threads before GPU driver "
++                 << "initialization, expected " << expected_threads
++                 << "; keeping the upstream sandbox start.";
++    return false;
++  }
++  if (ScanForOpenDirectories(proc_fd_) != DirectoryScan::kNone) {
++    LOG(WARNING) << "GPU sandbox: a directory is open (or the scan failed) "
++                    "before GPU driver initialization; keeping the upstream "
++                    "sandbox start.";
++    return false;
++  }
++  return true;
++#endif  // !BUILDFLAG(USE_SECCOMP_BPF)
++}
++
++bool SandboxLinux::PrepareSeccompBeforeDriverThreads(
++    sandbox::mojom::Sandbox sandbox_type,
++    PreSandboxHook broker_hook,
++    const Options& options) {
++  CHECK(!initialize_sandbox_ran_);
++  CHECK(!seccomp_preparation_cancelled_);
++  CHECK(!prepared_before_driver_threads_);
++  CHECK(!broker_process_);
++  CHECK(pre_initialized_);  // By CanPrepareSeccompBeforeDriverThreads().
++  CHECK(sandbox_type == sandbox::mojom::Sandbox::kGpu);
++
++#if !BUILDFLAG(USE_SECCOMP_BPF)
++  return false;  // CanPrepareSeccompBeforeDriverThreads() was false.
++#else
++  // Declines (nothing started) rather than CHECKs: these only fail if a thread
++  // or a directory appeared since CanPrepareSeccompBeforeDriverThreads(), or
++  // a scan could not complete.
++  if (!IsSingleThreaded()) {
++    LOG(WARNING) << "GPU sandbox: not single-threaded; keeping the upstream "
++                    "sandbox start.";
++    return false;
++  }
++  if (ScanForOpenDirectories(proc_fd_) != DirectoryScan::kNone) {
++    LOG(WARNING) << "GPU sandbox: a directory is open (or the scan failed); "
++                    "keeping the upstream sandbox start.";
++    return false;
++  }
++
++  // New threads inherit the signal mask of the thread that creates them.
++  // Seccomp traps (broker calls) are delivered as SIGSYS to the calling
++  // thread; if it blocks SIGSYS the kernel kills the process instead.
++  sigset_t sigsys_set;
++  sigset_t previous_mask;
++  CHECK_EQ(0, sigemptyset(&sigsys_set));
++  CHECK_EQ(0, sigaddset(&sigsys_set, SIGSYS));
++  CHECK_EQ(0, pthread_sigmask(SIG_UNBLOCK, &sigsys_set, &previous_mask));
++
++  // Starts the broker (TryStartBrokerProcess()). BrokerProcess::Fork()
++  // DCHECKs a single thread.
++  if (!std::move(broker_hook).Run(options) || !broker_process_) {
++    LOG(WARNING) << "GPU sandbox: the broker did not start; keeping the "
++                    "upstream sandbox start.";
++    if (broker_process_) {
++      StopBrokerProcess();
++    }
++    CHECK_EQ(0, pthread_sigmask(SIG_SETMASK, &previous_mask, nullptr));
++    return false;
++  }
++  prepared_before_driver_threads_ = true;
++  return true;
++#endif  // !BUILDFLAG(USE_SECCOMP_BPF)
++}
++
++void SandboxLinux::DiscardSeccompPreparation() {
++  CHECK(prepared_before_driver_threads_);
++  CHECK(!initialize_sandbox_ran_);
++  StopBrokerProcess();
++  prepared_before_driver_threads_ = false;
++}
++
++bool SandboxLinux::CancelSeccompPreparationIfUnused() {
++  if (initialize_sandbox_ran_ || seccomp_preparation_cancelled_ ||
++      (!prepared_before_driver_threads_ &&
++       !preinitialized_for_seccomp_preparation_)) {
++    return false;
++  }
++  if (prepared_before_driver_threads_) {
++    StopBrokerProcess();
++    prepared_before_driver_threads_ = false;
++  }
++  // InitializeSandbox() will not run in this process: close /proc as it would
++  // have (SealSandbox()) and let the destructor know.
++  SealSandbox();
++  seccomp_preparation_cancelled_ = true;
++  return true;
++}
++
++void SandboxLinux::StopBrokerProcess() {
++  // ~BrokerProcess() closes the IPC channel, then kills and reaps the broker.
++  syscall_broker::BrokerProcess* broker = broker_process_;
++  broker_process_ = nullptr;
++  delete broker;
++}
++
+ void SandboxLinux::StopThread(base::Thread* thread) {
+   DCHECK(thread);
+   StopThreadAndEnsureNotCounted(thread);
+@@ -565,6 +917,26 @@ void SandboxLinux::StartBrokerProcess(
+       base::BindOnce(&UpdateProcessTypeAndEnableSandbox, options)));
+ }
+ 
++bool SandboxLinux::TryStartBrokerProcess(
++    const syscall_broker::BrokerCommandSet& allowed_command_set,
++    std::vector<syscall_broker::BrokerFilePermission> permissions,
++    const Options& options) {
++  CHECK(!broker_process_);
++  // As StartBrokerProcess(), see there.
++  auto policy = std::make_optional<syscall_broker::BrokerSandboxConfig>(
++      allowed_command_set, std::move(permissions), EACCES);
++  broker_process_ = new syscall_broker::BrokerProcess(
++      std::move(policy),
++      syscall_broker::BrokerProcess::BrokerType::SIGNAL_BASED);
++  if (!broker_process_->Fork(
++          base::BindOnce(&UpdateProcessTypeAndEnableSandbox, options))) {
++    PLOG(WARNING) << "GPU sandbox: broker fork";
++    StopBrokerProcess();  // Not initialized: nothing to kill or reap.
++    return false;
++  }
++  return true;
++}
++
+ bool SandboxLinux::ShouldBrokerHandleSyscall(int sysno) const {
+   return broker_process_->IsSyscallAllowed(sysno);
+ }
+diff --git a/sandbox/policy/linux/sandbox_linux.h b/sandbox/policy/linux/sandbox_linux.h
+index 33e40cd..f899367 100644
+--- a/sandbox/policy/linux/sandbox_linux.h
++++ b/sandbox/policy/linux/sandbox_linux.h
+@@ -171,6 +171,59 @@ class SANDBOX_POLICY_EXPORT SandboxLinux {
+   // Stop |thread| in a way that can be trusted by the sandbox.
+   void StopThread(base::Thread* thread);
+ 
++  // chromium-frame 0027 (features::kGpuSandboxWithDriverThreads, GPU process
++  // on desktop Linux, whose drivers leave threads running by the time
++  // InitializeSandbox() is called). First of two phases.
++  //
++  // CanPrepareSeccompBeforeDriverThreads() changes nothing (other than
++  // running PreinitializeSandbox(), which InitializeSandbox() would run
++  // anyway): true if |sandbox_type| is kGpu, seccomp-BPF with TSYNC is wanted
++  // and supported, the process has exactly |expected_threads| threads and no
++  // directory is open. The caller then stops its other threads (tracing) and
++  // calls PrepareSeccompBeforeDriverThreads().
++  bool CanPrepareSeccompBeforeDriverThreads(
++      sandbox::mojom::Sandbox sandbox_type,
++      int expected_threads);
++
++  // On the main thread, single-threaded, before any GPU driver is loaded:
++  // re-checks that the process is single-threaded and has no open directory
++  // (a scan that fails closed), unblocks SIGSYS on this thread so that
++  // threads started from it later inherit an unblocked SIGSYS, and runs
++  // |broker_hook|, which must call TryStartBrokerProcess(), so the broker is
++  // forked from a single-threaded process. Returns false with nothing
++  // started (signal mask restored, no broker) if a re-check, the hook or the
++  // fork fails.
++  bool PrepareSeccompBeforeDriverThreads(sandbox::mojom::Sandbox sandbox_type,
++                                         PreSandboxHook broker_hook,
++                                         const Options& options);
++
++  // True once PrepareSeccompBeforeDriverThreads() succeeded and until
++  // DiscardSeccompPreparation(): the broker is running, and the hook passed
++  // to InitializeSandbox() must not start another one. With it, and only
++  // with it, a kGpu InitializeSandbox() may allow threads, and the caller
++  // must then allow them even if the process is single-threaded:
++  // StartSeccompBPF() checks right before installing the filter (after the
++  // hook) that every thread accepts SIGSYS and no directory is open, and
++  // installs it with TSYNC. If that check fails, or InitializeSandbox()
++  // returns without a filter for any other reason, the prepared broker is
++  // stopped; with --gpu-sandbox-failures-fatal (any value but "no") a failed
++  // check is fatal, as a multithreaded GPU start is upstream.
++  bool prepared_before_driver_threads() const {
++    return prepared_before_driver_threads_;
++  }
++
++  // Stops the broker started by PrepareSeccompBeforeDriverThreads(): back to
++  // the upstream state, InitializeSandbox() still to run (with a hook that
++  // starts its own broker).
++  void DiscardSeccompPreparation();
++
++  // For a process that will not call InitializeSandbox() (GPU initialization
++  // failed before it): stops the prepared broker and closes /proc. Returns
++  // false (and does nothing) if InitializeSandbox() already ran, or if neither
++  // a broker was prepared nor /proc opened by
++  // CanPrepareSeccompBeforeDriverThreads().
++  bool CancelSeccompPreparationIfUnused();
++
+   // Returns the status of the renderer and worker sandbox. Can only be queried
+   // after going through PreinitializeSandbox(). This is a bitmask and uses the
+   // constants defined in "enum Status" above. Since the status needs to be
+@@ -235,6 +288,13 @@ class SANDBOX_POLICY_EXPORT SandboxLinux {
+       std::vector<syscall_broker::BrokerFilePermission> permissions,
+       const Options& options);
+ 
++  // chromium-frame 0027: like StartBrokerProcess(), but returns false (and
++  // leaves no broker) instead of CHECK-failing if the fork fails.
++  bool TryStartBrokerProcess(
++      const syscall_broker::BrokerCommandSet& allowed_command_set,
++      std::vector<syscall_broker::BrokerFilePermission> permissions,
++      const Options& options);
++
+   // Returns true if the broker should handle a particular syscall indicated by
+   // |sysno|. This will typically return true for system calls that take
+   // filepaths as arguments.
+@@ -269,6 +329,10 @@ class SANDBOX_POLICY_EXPORT SandboxLinux {
+   // anymore.
+   void StopThreadAndEnsureNotCounted(base::Thread* thread) const;
+ 
++  // Deletes |broker_process_| (closes the channel, kills and reaps the
++  // broker). chromium-frame 0027.
++  void StopBrokerProcess();
++
+   // Engages the namespace sandbox as described for EngageNamespaceSandbox.
+   // Returns false if it fails to transition to a new user namespace, but
+   // after transitioning to a new user namespace we don't allow this function
+@@ -289,6 +353,12 @@ class SANDBOX_POLICY_EXPORT SandboxLinux {
+   bool seccomp_bpf_with_tsync_supported_;  // Accurate if pre_initialized_.
+   bool yama_is_enforcing_;                 // Accurate if pre_initialized_.
+   bool initialize_sandbox_ran_;            // InitializeSandbox() was called.
++  // PrepareSeccompBeforeDriverThreads() succeeded (chromium-frame 0027).
++  bool prepared_before_driver_threads_ = false;
++  // CancelSeccompPreparationIfUnused() ran: InitializeSandbox() must not.
++  bool seccomp_preparation_cancelled_ = false;
++  // CanPrepareSeccompBeforeDriverThreads() ran PreinitializeSandbox().
++  bool preinitialized_for_seccomp_preparation_ = false;
+   std::unique_ptr<SetuidSandboxClient> setuid_sandbox_client_;
+ #if BUILDFLAG(USING_SANITIZER)
+   std::unique_ptr<__sanitizer_sandbox_arguments> sanitizer_args_;

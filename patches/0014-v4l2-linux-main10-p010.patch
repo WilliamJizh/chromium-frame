@@ -1,0 +1,187 @@
+chromium-frame 0014: V4L2 stateful decoder on Linux: Main10 decodes to P010
+
+What: (1) V4L2FormatToVideoFrameLayout() derives the plane layout of
+single-memory-plane P010 (Y, then interleaved CbCr at stride * height, same
+stride; the Y plane's size ends where CbCr starts), and returns no layout
+(0010 turns that into a decode error) unless Y + CbCr accounts for
+sizeimage to within page alignment. (2) On Linux with iris,
+EnumeratePixelLayoutCandidates() offers exactly one candidate, decided by the
+CAPTURE format InitializeCAPTUREQueue() already read and checked (passed in,
+no second VIDIOC_G_FMT): P010 for P010/Q10C, NV12 for NV12/Q08C, nothing for
+any other FourCC (unknown bit depth is a decode error, never 8-bit output).
+Q08C/Q10C (UBWC) and the other bit depth are never offered; if the driver
+lacks the needed format the list is empty and CAPTURE setup fails with a
+decode error. Other stateful drivers keep the upstream list.
+Why: replaces the old 0014 (Main10 as 8-bit NV12). On iris, NV12 output of a
+10-bit stream is garbage (mean luma error 78 in 8-bit units against a
+software decode). P010 is exact: the layout above matches a software decode
+bit for bit at 1920x1080 and 5760x2880 (tools/test-xr/tools/v4l2_p010_probe.py
+and p010_compare.py). Before this patch V4L2Queue could not build a P010
+frame, and Fourcc::FromV4L2PixFmt() accepts Q08C/Q10C, so list order alone
+kept UBWC out. Also fixed: a failed second G_FMT or an unknown FourCC fell
+back to NV12; the filter is scoped to iris; the Y plane size.
+Origin: new for chromium-frame; the layout is the kernel's iris_vdec.c /
+iris_buffer.c P010 layout, confirmed with
+tools/test-xr/tools/v4l2_p010_probe.py.
+
+diff --git a/media/gpu/v4l2/v4l2_stateful_video_decoder.cc b/media/gpu/v4l2/v4l2_stateful_video_decoder.cc
+index 17b4595..4c338d7 100644
+--- a/media/gpu/v4l2/v4l2_stateful_video_decoder.cc
++++ b/media/gpu/v4l2/v4l2_stateful_video_decoder.cc
+@@ -27,8 +27,10 @@
+ #include "base/task/sequenced_task_runner.h"
+ #include "base/task/thread_pool.h"
+ #include "base/trace_event/trace_event.h"
++#include "build/build_config.h"
+ #include "media/base/media_log.h"
+ #include "media/base/media_switches.h"
++#include "media/base/video_types.h"
+ #include "media/gpu/chromeos/video_frame_resource.h"
+ #include "media/gpu/macros.h"
+ #include "media/gpu/v4l2/v4l2_device.h"
+@@ -869,7 +871,8 @@ bool V4L2StatefulVideoDecoder::InitializeCAPTUREQueue() {
+   const gfx::Size coded_size(v4l2_format.fmt.pix_mp.width,
+                              v4l2_format.fmt.pix_mp.height);
+   std::vector<ImageProcessor::PixelLayoutCandidate> candidates =
+-      EnumeratePixelLayoutCandidates(coded_size);
++      EnumeratePixelLayoutCandidates(coded_size,
++                                     v4l2_format.fmt.pix_mp.pixelformat);
+ 
+   // |visible_rect| is a subset of |coded_size| and represents the "natural"
+   // size of the video, e.g. a 1080p sequence could have 1920x1080 "natural" or
+@@ -975,7 +978,8 @@ bool V4L2StatefulVideoDecoder::InitializeCAPTUREQueue() {
+ 
+ std::vector<ImageProcessor::PixelLayoutCandidate>
+ V4L2StatefulVideoDecoder::EnumeratePixelLayoutCandidates(
+-    const gfx::Size& coded_size) {
++    const gfx::Size& coded_size,
++    uint32_t current_pixfmt) {
+   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+   DCHECK(CAPTURE_queue_) << "|CAPTURE_queue_| must be created at this point";
+ 
+@@ -983,6 +987,39 @@ V4L2StatefulVideoDecoder::EnumeratePixelLayoutCandidates(
+       base::BindRepeating(&HandledIoctl, device_fd_.get()),
+       V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
+ 
++#if BUILDFLAG(IS_LINUX)
++  // chromium-frame: on Linux the pipeline renders the driver's own CAPTURE
++  // buffers, so the candidate must match the stream's bit depth and be
++  // linear. Qualcomm iris enumerates NV12, Q08C, P010 and Q10C for every
++  // stream and decodes garbage into NV12 for a 10-bit one; Q08C/Q10C are
++  // UBWC-compressed, which nothing here can import. After the source change
++  // the driver's current format (|current_pixfmt|, read and checked by
++  // InitializeCAPTUREQueue()) reflects the bitstream: iris picks Q10C or P010
++  // for 10-bit, Q08C or NV12 for 8-bit. The profile can't decide (Main10 may
++  // carry 8-bit pictures, AV1 Main covers both). Only iris is filtered; other
++  // stateful drivers keep the upstream candidate list.
++  std::optional<Fourcc> wanted_fourcc;
++  if (is_iris_) {
++    const auto current_fourcc = Fourcc::FromV4L2PixFmt(current_pixfmt);
++    if (current_fourcc && (*current_fourcc == Fourcc(Fourcc::P010) ||
++                           *current_fourcc == Fourcc(Fourcc::Q10C))) {
++      wanted_fourcc = Fourcc(Fourcc::P010);
++    } else if (current_fourcc && (*current_fourcc == Fourcc(Fourcc::NV12) ||
++                                  *current_fourcc == Fourcc(Fourcc::Q08C))) {
++      wanted_fourcc = Fourcc(Fourcc::NV12);
++    } else {
++      // An unknown bit depth must not fall back to 8-bit output.
++      LOG(ERROR) << "iris CAPTURE format after source change is "
++                 << FourccToString(current_pixfmt)
++                 << ": unknown bit depth, no output format offered";
++      return {};
++    }
++    VLOG(2) << "CAPTURE format after source change: "
++            << FourccToString(current_pixfmt) << ", offering only "
++            << wanted_fourcc->ToString();
++  }
++#endif  // BUILDFLAG(IS_LINUX)
++
+   std::vector<ImageProcessor::PixelLayoutCandidate> candidates;
+   for (const uint32_t& pixfmt : v4l2_pix_fmts) {
+     const auto candidate_fourcc = Fourcc::FromV4L2PixFmt(pixfmt);
+@@ -994,6 +1031,16 @@ V4L2StatefulVideoDecoder::EnumeratePixelLayoutCandidates(
+     // bit depth: Some drivers (QC?) will support and enumerate both a high bit
+     // depth and a low bit depth pixel formats. We'd like to choose the higher
+     // bit depth and let Chrome's display pipeline decide what to do.
++#if BUILDFLAG(IS_LINUX)
++    // chromium-frame: on iris the only candidate is P010 for 10-bit and NV12
++    // for 8-bit streams. If the driver doesn't offer it the list is empty and
++    // CAPTURE setup fails: a decode error, never a wrong picture.
++    if (wanted_fourcc && *candidate_fourcc != *wanted_fourcc) {
++      VLOG(2) << "Not offering CAPTURE format " << candidate_fourcc->ToString()
++              << " (want " << wanted_fourcc->ToString() << ")";
++      continue;
++    }
++#endif  // BUILDFLAG(IS_LINUX)
+ 
+     candidates.emplace_back(ImageProcessor::PixelLayoutCandidate{
+         .fourcc = *candidate_fourcc, .size = coded_size});
+diff --git a/media/gpu/v4l2/v4l2_stateful_video_decoder.h b/media/gpu/v4l2/v4l2_stateful_video_decoder.h
+index c877d79..6be4cd4 100644
+--- a/media/gpu/v4l2/v4l2_stateful_video_decoder.h
++++ b/media/gpu/v4l2/v4l2_stateful_video_decoder.h
+@@ -97,9 +97,11 @@ class MEDIA_GPU_EXPORT V4L2StatefulVideoDecoder : public VideoDecoderMixin {
+   // Before |CAPTURE_queue_| is to be configured, we need to ask our |client_|
+   // (usually VideoDecoderPipeline) to PickDecoderOutputFormat(), for which we
+   // provide some candidates. This method enumerates such candidates, or returns
+-  // an empty vector.
++  // an empty vector. |current_pixfmt| is the CAPTURE queue's format after the
++  // source change (chromium-frame: on iris it decides the bit depth).
+   std::vector<ImageProcessor::PixelLayoutCandidate>
+-  EnumeratePixelLayoutCandidates(const gfx::Size& coded_size);
++  EnumeratePixelLayoutCandidates(const gfx::Size& coded_size,
++                                 uint32_t current_pixfmt);
+ 
+   // Estimates the number of buffers needed for the |CAPTURE_queue_| and for
+   // codec reference requirements.This function cannot fail (at least returns a
+diff --git a/media/gpu/v4l2/v4l2_utils.cc b/media/gpu/v4l2/v4l2_utils.cc
+index 5a3b2a7..6746e7d 100644
+--- a/media/gpu/v4l2/v4l2_utils.cc
++++ b/media/gpu/v4l2/v4l2_utils.cc
+@@ -286,7 +286,8 @@ std::optional<VideoFrameLayout> V4L2FormatToVideoFrameLayout(
+   }
+   // For the case that #color planes > #buffers, it fills stride of color
+   // plane which does not map to buffer.
+-  // Right now only some pixel formats are supported: NV12, YUV420, YVU420.
++  // Right now only some pixel formats are supported: NV12, P010, YUV420,
++  // YVU420.
+   if (num_color_planes > num_buffers) {
+     const int32_t y_stride = UNSAFE_TODO(planes[0]).stride;
+     // Note that y_stride is from v4l2 bytesperline and its type is uint32_t.
+@@ -300,6 +301,36 @@ std::optional<VideoFrameLayout> V4L2FormatToVideoFrameLayout(
+                             y_stride_abs * pix_mp.height / 2);
+         DCHECK_EQ(2u, planes.size());
+         break;
++      case V4L2_PIX_FMT_P010: {
++        // chromium-frame: single-memory-plane P010 (Qualcomm iris). Like NV12:
++        // the interleaved CbCr plane has the Y stride and starts right after
++        // |pix_mp.height| rows of Y; |pix_mp.height| is the driver's padded
++        // height (iris: 32-aligned, and its chroma plane is 16-row aligned,
++        // which height/2 always is then). The driver reports no chroma offset,
++        // so check that this derivation accounts for the buffer exactly:
++        // |sizeimage| must hold Y plus CbCr and must not exceed it by more
++        // than page alignment (iris: equal at every size tried). Anything
++        // else means padding we can't see; fail instead of guessing.
++        const size_t y_area = y_stride_abs * pix_mp.height;
++        const size_t uv_area = y_area / 2;
++        const size_t needed = y_area + uv_area;
++        const size_t sizeimage = UNSAFE_TODO(pix_mp.plane_fmt[0]).sizeimage;
++        if (y_stride % 2 != 0 || pix_mp.height % 2 != 0 ||
++            y_stride_abs < 2u * pix_mp.width || sizeimage < needed ||
++            sizeimage - needed >= 0x1000) {
++          VLOGF(1) << "Unexpected single-plane P010 layout: " << pix_mp.width
++                   << "x" << pix_mp.height << " stride " << y_stride
++                   << " sizeimage " << sizeimage << " (Y+CbCr " << needed
++                   << ")";
++          return std::nullopt;
++        }
++        // The Y plane ends where CbCr starts (V4L2 reported the whole
++        // buffer as its size).
++        planes.front().size = y_area;
++        planes.emplace_back(y_stride, y_area, uv_area);
++        DCHECK_EQ(2u, planes.size());
++        break;
++      }
+       case V4L2_PIX_FMT_YUV420:
+       case V4L2_PIX_FMT_YVU420: {
+         // The spec claims that two Cx rows (including padding) is exactly as

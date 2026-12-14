@@ -1,0 +1,15 @@
+{
+  "manifest_version": 3,
+  "name": "Chromium Frame controllers",
+  "version": "0.1",
+  "description": "WebXR pages that only ask for hand tracking as an option get controllers instead: the Steam Frame has no camera hand tracking, SteamVR derives hand joints from the controllers.",
+  "content_scripts": [
+    {
+      "matches": ["<all_urls>"],
+      "all_frames": true,
+      "run_at": "document_start",
+      "world": "MAIN",
+      "js": ["controllers.js"]
+    }
+  ]
+}

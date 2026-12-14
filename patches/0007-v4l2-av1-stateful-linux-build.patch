@@ -1,0 +1,203 @@
+chromium-frame 0007: V4L2 AV1 on Linux: stateful AV1 without the stateless delegate
+
+What: new GN arg use_v4l2_stateless_av1_decoder (default
+use_v4l2_codec && use_av1_hw_decoder, i.e. upstream behaviour) and buildflag
+USE_V4L2_STATELESS_AV1_DECODER gate the V4L2 stateless AV1 delegate, its
+request controls, control logging, the V4L2_PIX_FMT_AV1_FRAME profile entry
+and the v4l2_stateless_decoder test tool. Stateful AV1 (V4L2_PIX_FMT_AV1,
+"AV01", what iris exposes) stays under USE_AV1_HW_DECODER. Missing AV1
+profile control values are defined when the sysroot lacks them.
+Why: use_av1_hw_decoder=true on Linux compiles the stateless AV1 delegate,
+which needs V4L2_CID_STATELESS_AV1_* from kernel UAPI >= 6.5; Chromium's
+bullseye sysroot has linux-libc-dev 6.1 (generated_package_lists/
+bullseye.arm64), so the build fails. With this patch args.gn sets
+use_av1_hw_decoder=true + use_v4l2_stateless_av1_decoder=false.
+Origin: mmis1000/chromium-webxr-steam-frame patches/0003-v4l2-stateful-av1-
+build.patch (built into their 158.0.8127.107 release). Ported to
+159.0.8154.58: all 7 hunks apply to 159 unchanged (offsets only), re-based
+onto 0006.
+Differs from yellkell 0014, which instead limited every AV1 V4L2 path to
+ChromeOS (no AV1 hardware decode on the Frame at all).
+
+diff --git a/media/gpu/BUILD.gn b/media/gpu/BUILD.gn
+index 50a21ab..9730c85 100644
+--- a/media/gpu/BUILD.gn
++++ b/media/gpu/BUILD.gn
+@@ -18,6 +18,7 @@ buildflag_header("buildflags") {
+ 
+   flags = [
+     "USE_AV1_HW_DECODER=$use_av1_hw_decoder",
++    "USE_V4L2_STATELESS_AV1_DECODER=$use_v4l2_stateless_av1_decoder",
+     "USE_VAAPI=$use_vaapi",
+     "USE_VAAPI_IMAGE_CODECS=$use_vaapi_image_codecs",
+     "USE_V4L2_CODEC=$use_v4l2_codec",
+diff --git a/media/gpu/args.gni b/media/gpu/args.gni
+index c373e8c..a25b221 100644
+--- a/media/gpu/args.gni
++++ b/media/gpu/args.gni
+@@ -60,3 +60,10 @@ declare_args() {
+   use_av1_hw_decoder =
+       is_chromeos || (is_linux && use_vaapi) || is_win || is_apple
+ }
++
++# Stateful V4L2 AV1 does not require the stateless request API headers.
++declare_args() {
++  use_v4l2_stateless_av1_decoder = use_v4l2_codec && use_av1_hw_decoder
++}
++assert(!use_v4l2_stateless_av1_decoder ||
++       (use_v4l2_codec && use_av1_hw_decoder))
+diff --git a/media/gpu/v4l2/BUILD.gn b/media/gpu/v4l2/BUILD.gn
+index 504ae16..f868da9 100644
+--- a/media/gpu/v4l2/BUILD.gn
++++ b/media/gpu/v4l2/BUILD.gn
+@@ -61,7 +61,7 @@ source_set("v4l2") {
+   ]
+ 
+   # enable_av1_v4l2_decoder
+-  if (use_av1_hw_decoder) {
++  if (use_v4l2_stateless_av1_decoder) {
+     sources += [
+       "v4l2_video_decoder_delegate_av1.cc",
+       "v4l2_video_decoder_delegate_av1.h",
+@@ -195,7 +195,7 @@ executable("v4l2_stateless_decoder") {
+     ]
+   }
+ 
+-  if (use_av1_hw_decoder) {
++  if (use_v4l2_stateless_av1_decoder) {
+     sources += [
+       "test/av1_decoder.cc",
+       "test/av1_decoder.h",
+@@ -207,6 +207,7 @@ executable("v4l2_stateless_decoder") {
+     "//crypto",
+     "//media",
+     "//media:test_support",
++    "//media/gpu:buildflags",
+     "//media/gpu:common",
+     "//third_party/libgav1:libgav1_parser",
+     "//third_party/libyuv",
+diff --git a/media/gpu/v4l2/test/v4l2_stateless_decoder.cc b/media/gpu/v4l2/test/v4l2_stateless_decoder.cc
+index ca7c519..678816c 100644
+--- a/media/gpu/v4l2/test/v4l2_stateless_decoder.cc
++++ b/media/gpu/v4l2/test/v4l2_stateless_decoder.cc
+@@ -16,13 +16,13 @@
+ #include "base/strings/string_util.h"
+ #include "base/strings/stringprintf.h"
+ #include "crypto/obsolete/md5.h"
++#include "media/gpu/buildflags.h"
+ #include "media/gpu/v4l2/test/video_decoder.h"
+ #include "media/gpu/v4l2/test/vp8_decoder.h"
+ #include "media/gpu/v4l2/test/vp9_decoder.h"
+ #include "media/media_buildflags.h"
+ 
+-// AV1 stateless decoding not supported upstream yet
+-#if BUILDFLAG(IS_CHROMEOS)
++#if BUILDFLAG(USE_V4L2_STATELESS_AV1_DECODER)
+ #include "media/gpu/v4l2/test/av1_decoder.h"
+ #endif
+ #include "media/gpu/v4l2/test/h264_decoder.h"
+@@ -30,8 +30,7 @@
+ #include "media/gpu/v4l2/test/h265_decoder.h"
+ #endif
+ 
+-// AV1 stateless decoding not supported upstream yet
+-#if BUILDFLAG(IS_CHROMEOS)
++#if BUILDFLAG(USE_V4L2_STATELESS_AV1_DECODER)
+ using media::v4l2_test::Av1Decoder;
+ #endif
+ using media::v4l2_test::H264Decoder;
+@@ -110,8 +109,7 @@ std::unique_ptr<VideoDecoder> CreateVideoDecoder(
+ 
+   std::unique_ptr<VideoDecoder> decoder;
+ 
+-// AV1 stateless decoding not supported upstream yet
+-#if BUILDFLAG(IS_CHROMEOS)
++#if BUILDFLAG(USE_V4L2_STATELESS_AV1_DECODER)
+   decoder = Av1Decoder::Create(stream);
+ #endif
+ 
+diff --git a/media/gpu/v4l2/v4l2_utils.cc b/media/gpu/v4l2/v4l2_utils.cc
+index 0aed2c3..f2caed5 100644
+--- a/media/gpu/v4l2/v4l2_utils.cc
++++ b/media/gpu/v4l2/v4l2_utils.cc
+@@ -36,6 +36,17 @@
+ #include "media/media_buildflags.h"
+ #include "ui/gfx/geometry/size.h"
+ 
++// Chromium's Linux sysroot may lack AV1 profile controls.
++// These are the upstream Linux UAPI values.
++#ifndef V4L2_CID_MPEG_VIDEO_AV1_PROFILE
++#define V4L2_CID_MPEG_VIDEO_AV1_PROFILE (V4L2_CID_CODEC_BASE + 655)
++enum v4l2_mpeg_video_av1_profile {
++  V4L2_MPEG_VIDEO_AV1_PROFILE_MAIN = 0,
++  V4L2_MPEG_VIDEO_AV1_PROFILE_HIGH = 1,
++  V4L2_MPEG_VIDEO_AV1_PROFILE_PROFESSIONAL = 2,
++};
++#endif
++
+ // This has not been accepted upstream.
+ #ifndef V4L2_PIX_FMT_AV1
+ #define V4L2_PIX_FMT_AV1 v4l2_fourcc('A', 'V', '0', '1') /* AV1 */
+@@ -346,7 +357,9 @@ constexpr auto kV4L2CodecPixFmtToProfileCID =
+         {V4L2_PIX_FMT_VP9_FRAME, V4L2_CID_MPEG_VIDEO_VP9_PROFILE},
+ #if BUILDFLAG(USE_AV1_HW_DECODER)
+         {V4L2_PIX_FMT_AV1, V4L2_CID_MPEG_VIDEO_AV1_PROFILE},
++#if BUILDFLAG(USE_V4L2_STATELESS_AV1_DECODER)
+         {V4L2_PIX_FMT_AV1_FRAME, V4L2_CID_MPEG_VIDEO_AV1_PROFILE},
++#endif
+ #endif
+     });
+ 
+@@ -739,7 +752,7 @@ std::string ControlToString(const T (&arr)[N][M], const std::string control) {
+     s << ControlToString(base->control, #control); \
+   } while (0)
+ 
+-#if BUILDFLAG(USE_AV1_HW_DECODER)
++#if BUILDFLAG(USE_V4L2_STATELESS_AV1_DECODER)
+ static std::string PrintStatelessAV1Control(
+     const struct v4l2_ext_control* ext_ctrls) {
+   std::ostringstream s;
+@@ -1215,7 +1228,7 @@ std::string V4L2ControlsToString(const struct v4l2_ext_controls* ctrls) {
+ 
+   for (uint32_t i = 0; i < ctrls->count; ++i) {
+     switch (ext_ctrls->id) {
+-#if BUILDFLAG(USE_AV1_HW_DECODER)
++#if BUILDFLAG(USE_V4L2_STATELESS_AV1_DECODER)
+       case V4L2_CID_STATELESS_AV1_SEQUENCE:
+       case V4L2_CID_STATELESS_AV1_TILE_GROUP_ENTRY:
+       case V4L2_CID_STATELESS_AV1_FRAME:
+diff --git a/media/gpu/v4l2/v4l2_video_decoder.cc b/media/gpu/v4l2/v4l2_video_decoder.cc
+index 5ced27f..acc2c8c 100644
+--- a/media/gpu/v4l2/v4l2_video_decoder.cc
++++ b/media/gpu/v4l2/v4l2_video_decoder.cc
+@@ -767,7 +767,7 @@ CroStatus V4L2VideoDecoder::SetExtCtrlsInit(const gfx::Size& size,
+   struct v4l2_ctrl_hevc_sps v4l2_hevc_sps;
+   struct v4l2_ctrl_vp8_frame v4l2_vp8_frame;
+   struct v4l2_ctrl_vp9_frame v4l2_vp9_frame;
+-#if BUILDFLAG(USE_AV1_HW_DECODER)
++#if BUILDFLAG(USE_V4L2_STATELESS_AV1_DECODER)
+   struct v4l2_ctrl_av1_sequence v4l2_av1_sequence;
+ #endif
+ 
+@@ -830,7 +830,7 @@ CroStatus V4L2VideoDecoder::SetExtCtrlsInit(const gfx::Size& size,
+     ctrl.ptr = &v4l2_vp9_frame;
+ 
+     ctrls.push_back(ctrl);
+-#if BUILDFLAG(USE_AV1_HW_DECODER)
++#if BUILDFLAG(USE_V4L2_STATELESS_AV1_DECODER)
+   } else if (input_format_fourcc_ == V4L2_PIX_FMT_AV1_FRAME) {
+     // AV1 requires that the |bit_depth| parameter be set to enable
+     // formats on the CAPTURE queue. And flags has to be set for profile 0
+diff --git a/media/gpu/v4l2/v4l2_video_decoder_backend_stateless.cc b/media/gpu/v4l2/v4l2_video_decoder_backend_stateless.cc
+index a890ebb..eed9cdf 100644
+--- a/media/gpu/v4l2/v4l2_video_decoder_backend_stateless.cc
++++ b/media/gpu/v4l2/v4l2_video_decoder_backend_stateless.cc
+@@ -754,7 +754,7 @@ bool V4L2StatelessVideoDecoderBackend::CreateDecoder() {
+     decoder_ = std::make_unique<VP9Decoder>(
+         std::make_unique<V4L2VideoDecoderDelegateVP9>(this, device_.get()),
+         profile_, color_space_);
+-#if BUILDFLAG(USE_AV1_HW_DECODER)
++#if BUILDFLAG(USE_V4L2_STATELESS_AV1_DECODER)
+   } else if (profile_ >= AV1PROFILE_MIN && profile_ <= AV1PROFILE_MAX) {
+     decoder_ = std::make_unique<AV1Decoder>(
+         std::make_unique<V4L2VideoDecoderDelegateAV1>(this, device_.get()),

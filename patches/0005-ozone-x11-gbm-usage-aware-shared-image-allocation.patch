@@ -1,0 +1,158 @@
+chromium-frame 0005: Ozone/X11: don't claim SharedImage allocations GBM can't make
+
+What: OzoneImageBackingFactory::IsSupported() refuses an allocation
+(gmb_type EMPTY_BUFFER) when the Ozone platform can allocate the format
+neither for the usage CreateSharedImageInternal() asks for nor for its
+GPU_READ fallback. To ask that per usage, SurfaceFactoryOzone gets
+CanCreateNativePixmapForFormatAndUsage() (default: the old per-format
+answer, so Wayland/DRM/headless are unchanged); X11 answers it from
+GBMSupportX11's existing allocation probe via a new IsConfigSupported().
+Imports of client buffers (V4L2 decoder output, gmb_type NATIVE_PIXMAP) are
+not affected.
+Why: mmis1000's Chromium 158 on the headset (X11 on gamescope, Skia on
+Vulkan) logged "gbm_support_x11.cc: Can't create buffer -- unsupported
+config: usage=GPU_READ, format=(Y_UV, 420, 8unorm, ExtSamplerOff)" in pairs
+(first try + GPU_READ fallback) once per frame and showed no picture.
+The Ozone factory said yes because GBM
+lists NV12 for some usage (CanCreateBufferForFormat), then failed every
+allocation; SharedImageFactory::GetFactoryByUsage() takes the first factory
+that says yes and never tries the next one. Factory order (159
+shared_image_factory.cc): WrappedSkImage, GLTexture, AngleVulkan (with
+VulkanFromANGLE), EGLImage, Ozone, ExternalVkImage (Skia on Vulkan). The
+allocations reaching Ozone are those every earlier factory declined (e.g.
+GLTexture refuses Vulkan display/raster usage); with this patch they go to
+ExternalVkImageBackingFactory when Skia is on Vulkan (it allocates
+non-external-sampler multi-planar formats per plane), else they fail with
+"Could not find SharedImageBackingFactory" (debug label in that line).
+Which allocation this is was not identified by reading; patch 0011 logs it.
+Origin: new for chromium-frame (no reference build has it; yellkell's 157
+avoids the symptom with VulkanFromANGLE, mmis1000's 158 shows it).
+
+diff --git a/gpu/command_buffer/service/shared_image/ozone_image_backing_factory.cc b/gpu/command_buffer/service/shared_image/ozone_image_backing_factory.cc
+index 99dd3cb..41d6f0f 100644
+--- a/gpu/command_buffer/service/shared_image/ozone_image_backing_factory.cc
++++ b/gpu/command_buffer/service/shared_image/ozone_image_backing_factory.cc
+@@ -274,6 +274,21 @@ bool OzoneImageBackingFactory::IsSupported(
+   if (!factory->CanCreateNativePixmapForFormat(format)) {
+     return false;
+   }
++  // For an allocation (no client buffer), CreateSharedImageInternal() asks
++  // for GetBufferUsage(usage) and falls back to GPU_READ. If the platform can
++  // allocate neither, say so now: SharedImageFactory then picks the next
++  // backing factory (e.g. ExternalVkImageBackingFactory, which allocates
++  // multi-planar images per plane) instead of a backing that can only fail.
++  // Seen on the Steam Frame (X11 on gamescope, Skia on Vulkan): every
++  // software-decoded NV12 video frame failed with "Can't create buffer --
++  // unsupported config: usage=GPU_READ" and no picture was shown.
++  if (gmb_type == gfx::EMPTY_BUFFER &&
++      !factory->CanCreateNativePixmapForFormatAndUsage(format,
++                                                       GetBufferUsage(usage)) &&
++      !factory->CanCreateNativePixmapForFormatAndUsage(
++          format, gfx::BufferUsage::GPU_READ)) {
++    return false;
++  }
+ 
+   ui::GLOzone* gl_ozone = factory->GetCurrentGLOzone();
+   if (used_by_gl && (!gl_ozone || !gl_ozone->CanImportNativePixmap(format))) {
+diff --git a/ui/gfx/linux/gbm_support_x11.cc b/ui/gfx/linux/gbm_support_x11.cc
+index 83362ba..7792b56 100644
+--- a/ui/gfx/linux/gbm_support_x11.cc
++++ b/ui/gfx/linux/gbm_support_x11.cc
+@@ -153,6 +153,12 @@ std::unique_ptr<GbmBuffer> GBMSupportX11::CreateBuffer(
+                                size, BufferUsageToGbmFlags(usage));
+ }
+ 
++bool GBMSupportX11::IsConfigSupported(viz::SharedImageFormat format,
++                                      gfx::BufferUsage usage) const {
++  return device_ && std::ranges::contains(supported_configs_,
++                                          BufferUsageAndSIFormat(usage, format));
++}
++
+ bool GBMSupportX11::CanCreateBufferForFormat(viz::SharedImageFormat format) {
+   return device_ && device_->CanCreateBufferForFormat(
+                         GetFourCCFormatFromSharedImageFormat(format));
+diff --git a/ui/gfx/linux/gbm_support_x11.h b/ui/gfx/linux/gbm_support_x11.h
+index 1374de6..f1cd004 100644
+--- a/ui/gfx/linux/gbm_support_x11.h
++++ b/ui/gfx/linux/gbm_support_x11.h
+@@ -33,6 +33,10 @@ class COMPONENT_EXPORT(GBM_SUPPORT_X11) GBMSupportX11 {
+                                           gfx::BufferUsage usage);
+ 
+   bool CanCreateBufferForFormat(viz::SharedImageFormat format);
++  // Whether CreateBuffer() accepts |format| with |usage|, i.e. whether that
++  // config passed the allocation probe in CreateSupportedConfigList().
++  bool IsConfigSupported(viz::SharedImageFormat format,
++                         gfx::BufferUsage usage) const;
+   std::unique_ptr<GbmBuffer> CreateBufferFromHandle(
+       const gfx::Size& size,
+       viz::SharedImageFormat format,
+diff --git a/ui/ozone/platform/x11/x11_surface_factory.cc b/ui/ozone/platform/x11/x11_surface_factory.cc
+index 6d7c6e6..9ed8000 100644
+--- a/ui/ozone/platform/x11/x11_surface_factory.cc
++++ b/ui/ozone/platform/x11/x11_surface_factory.cc
+@@ -257,6 +257,17 @@ bool X11SurfaceFactory::CanCreateNativePixmapForFormat(
+   return ui::GBMSupportX11::GetInstance()->CanCreateBufferForFormat(format);
+ }
+ 
++bool X11SurfaceFactory::CanCreateNativePixmapForFormatAndUsage(
++    viz::SharedImageFormat format,
++    gfx::BufferUsage usage) {
++  // CreateNativePixmap() goes through GBMSupportX11::CreateBuffer(), which
++  // only allocates configs that passed its probe. A DRI3 GBM device can
++  // support a format for some usages only (Steam Frame under gamescope: NV12
++  // is refused for GPU_READ), which CanCreateNativePixmapForFormat() can't
++  // express.
++  return ui::GBMSupportX11::GetInstance()->IsConfigSupported(format, usage);
++}
++
+ scoped_refptr<gfx::NativePixmap>
+ X11SurfaceFactory::CreateNativePixmapFromHandle(
+     gfx::AcceleratedWidget widget,
+diff --git a/ui/ozone/platform/x11/x11_surface_factory.h b/ui/ozone/platform/x11/x11_surface_factory.h
+index 78e19a7..0807d35 100644
+--- a/ui/ozone/platform/x11/x11_surface_factory.h
++++ b/ui/ozone/platform/x11/x11_surface_factory.h
+@@ -45,6 +45,8 @@ class X11SurfaceFactory : public SurfaceFactoryOzone {
+       gfx::BufferUsage usage,
+       std::optional<gfx::Size> framebuffer_size = std::nullopt) override;
+   bool CanCreateNativePixmapForFormat(viz::SharedImageFormat format) override;
++  bool CanCreateNativePixmapForFormatAndUsage(viz::SharedImageFormat format,
++                                              gfx::BufferUsage usage) override;
+   scoped_refptr<gfx::NativePixmap> CreateNativePixmapFromHandle(
+       gfx::AcceleratedWidget widget,
+       gfx::Size size,
+diff --git a/ui/ozone/public/surface_factory_ozone.cc b/ui/ozone/public/surface_factory_ozone.cc
+index cb2055b..3c2852a 100644
+--- a/ui/ozone/public/surface_factory_ozone.cc
++++ b/ui/ozone/public/surface_factory_ozone.cc
+@@ -88,6 +88,12 @@ scoped_refptr<gfx::NativePixmap> SurfaceFactoryOzone::CreateNativePixmap(
+   return nullptr;
+ }
+ 
++bool SurfaceFactoryOzone::CanCreateNativePixmapForFormatAndUsage(
++    viz::SharedImageFormat format,
++    gfx::BufferUsage usage) {
++  return CanCreateNativePixmapForFormat(format);
++}
++
+ bool SurfaceFactoryOzone::CanCreateNativePixmapForFormat(
+     viz::SharedImageFormat format) {
+   // It's up to specific implementations of this method to report an inability
+diff --git a/ui/ozone/public/surface_factory_ozone.h b/ui/ozone/public/surface_factory_ozone.h
+index 6a2b4bb..2902b10 100644
+--- a/ui/ozone/public/surface_factory_ozone.h
++++ b/ui/ozone/public/surface_factory_ozone.h
+@@ -153,6 +153,13 @@ class COMPONENT_EXPORT(OZONE_BASE) SurfaceFactoryOzone {
+ 
+   virtual bool CanCreateNativePixmapForFormat(viz::SharedImageFormat format);
+ 
++  // Whether CreateNativePixmap() can allocate a buffer of |format| for
++  // |usage|. Defaults to CanCreateNativePixmapForFormat(); platforms that know
++  // their allocator's per-usage limits (X11) override it.
++  virtual bool CanCreateNativePixmapForFormatAndUsage(
++      viz::SharedImageFormat format,
++      gfx::BufferUsage usage);
++
+   // Create a single native buffer from an existing handle. Takes ownership of
+   // |handle| and can be called on any thread.
+   virtual scoped_refptr<gfx::NativePixmap> CreateNativePixmapFromHandle(

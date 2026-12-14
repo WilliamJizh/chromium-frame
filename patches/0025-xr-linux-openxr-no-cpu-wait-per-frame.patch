@@ -1,0 +1,632 @@
+chromium-frame 0025: WebXR on Linux OpenXR: no CPU wait for the GPU per frame
+
+What: the Vulkan binding stops waiting on the CPU twice per frame.
+- WaitOnSyncFd() keeps a dup of the page-done sync file; each copy of the
+  frame (one per layer) imports its own semaphore from it and waits on it
+  on the GPU (159 submitted an empty batch waiting on the semaphore and
+  CPU-waited its fence, openxr_vulkan_context.cc:720-727).
+- The copy into the swapchain is submitted without waiting (159:
+  vkWaitForFences after every copy, :890). Each intermediate image has its
+  own command buffer and fence and keeps its semaphore until that fence
+  signals; WaitForImage() waits for an image's last copy before the page
+  draws into it again (OnSwapchainImageReady), before it is destroyed
+  (DestroyIntermediateImage, so 0022's re-create-all stays safe) and before
+  its swapchain is destroyed (new OpenXrGraphicsBinding::
+  OnSwapchainDestroying(), called before xrDestroySwapchain, also when the
+  session ends). DestroyCommandPool() waits for the queue to go idle.
+- The implicit-fence path (WaitOnWriteFence, no GPU fence) still waits on
+  the CPU, and clears any stale sync file.
+Why: the render loop hands the page its next frame only after the current
+one is submitted, so with both waits the page's CPU work and the GPU's
+work never overlapped: a frame cost page time + GPU time. yellkell's Fire
+Fight 2 measurement: a third of 108 Hz before, a steady half (p99 18.9 ms)
+after. A copy still writing into a destroyed swapchain image faulted the
+GPU on the Frame ("gpu fault ... dir=WRITE", then all GL contexts lost),
+hence OnSwapchainDestroying.
+Origin: port of yellkell/frameplayer docs/webxr/patches/0011 ("xr: Linux
+OpenXR doesn't wait for the GPU each frame") to 159, rewritten for 159's
+restructured binding (per-layer VulkanLayerData, TransferToSwapchainImage
+from 0022). One deliberate difference: frameplayer moved a single
+semaphore to the first copy; a frame with several layers would then copy
+the later layers without waiting for the page (a later submit is not
+ordered after an earlier submit's semaphore wait), so every copy imports
+its own semaphore here. Needs 0022 and 0026 (applies on top of them).
+The copy's semaphore wait uses destination stage TOP_OF_PIPE, so the
+source's layout transition also waits for the page (with TRANSFER only the
+copy was held back). Lifetime bookkeeping: vkResetFences is
+checked; a submit returning VK_ERROR_DEVICE_LOST counts as submitted (its
+semaphore is kept until WaitForImage); WaitForImage clears a copy only
+after VK_SUCCESS or a lost device, falls back to vkQueueWaitIdle, and
+otherwise keeps the resources and returns false (DestroyIntermediateImage
+then leaks the image instead of freeing memory in use); a lost device
+stops all later copies and the render loop ends the session
+(OpenXrGraphicsBinding::IsGraphicsDeviceLost(), ExitPresent
+kSubmitFrameFailed).
+Status: in the series. Interleaved A/B on the Frame (build 1 without, build
+1b with this patch, two runs each): SteamVR app CPU time per frame 8.8-19.7
+ms -> 2.9-10.3 ms; 4K HEVC alpha=0&aa=1 sub 86.0 -> 89.4 XR fps,
+reprojections 361 -> 45; 6K sub unchanged at ~45 fps (GPU bound, 12 ms GPU
+per frame); tex neutral at 90 fps; no Vulkan, OpenXR or GL errors, colour
+checks 18/18 in both.
+
+diff --git a/device/vr/openxr/linux/openxr_graphics_binding_vulkan.cc b/device/vr/openxr/linux/openxr_graphics_binding_vulkan.cc
+index c28a885..efc1cec 100644
+--- a/device/vr/openxr/linux/openxr_graphics_binding_vulkan.cc
++++ b/device/vr/openxr/linux/openxr_graphics_binding_vulkan.cc
+@@ -465,6 +465,17 @@ bool OpenXrGraphicsBindingVulkan::SetOverlayTexture(
+ void OpenXrGraphicsBindingVulkan::OnSwapchainImageReady(
+     OpenXrCompositionLayer& layer,
+     gpu::SharedImageInterface* sii) {
++  // chromium-frame: the page draws into this slot next, so the last copy out
++  // of it must be done (copies are not waited for when submitted).
++  VulkanLayerData& layer_data = GetVulkanLayerData(layer);
++  OpenXrSwapchainInfo* active_info = layer.GetActiveSwapchainImage();
++  if (active_info && vulkan_ && vulkan_->valid()) {
++    const size_t index =
++        static_cast<size_t>(active_info - layer.GetSwapchainImages().data());
++    if (index < layer_data.intermediate_images.size()) {
++      vulkan_->WaitForImage(layer_data.intermediate_images[index]);
++    }
++  }
+   // chromium-frame: if the page's framebuffer size changed since the images
+   // were made (UpdateLayerBounds only resizes at once when a frame is
+   // pending), re-create them before the page gets this one, as the Android
+@@ -472,6 +483,25 @@ void OpenXrGraphicsBindingVulkan::OnSwapchainImageReady(
+   ResizeIntermediateImagesIfNeeded(layer, sii);
+ }
+ 
++bool OpenXrGraphicsBindingVulkan::IsGraphicsDeviceLost() const {
++  return vulkan_ && vulkan_->device_lost();
++}
++
++void OpenXrGraphicsBindingVulkan::OnSwapchainDestroying(
++    OpenXrCompositionLayer& layer) {
++  // chromium-frame: the last frames' copies into the swapchain are not waited
++  // for when they are submitted; one still writing into a destroyed swapchain
++  // image faulted the GPU (Steam Frame: "gpu fault ... dir=WRITE", then every
++  // GL context on the device was lost).
++  if (!vulkan_ || !vulkan_->valid()) {
++    return;
++  }
++  for (OpenXrVulkanContext::IntermediateImage& image :
++       GetVulkanLayerData(layer).intermediate_images) {
++    vulkan_->WaitForImage(image);
++  }
++}
++
+ void OpenXrGraphicsBindingVulkan::ResizeIntermediateImagesIfNeeded(
+     OpenXrCompositionLayer& layer,
+     gpu::SharedImageInterface* sii) {
+@@ -480,10 +510,9 @@ void OpenXrGraphicsBindingVulkan::ResizeIntermediateImagesIfNeeded(
+       GetVulkanLayerData(layer).image_size == GetIntermediateImageSize(layer)) {
+     return;
+   }
+-  // All slots are re-created at once. None is in use: the copy into the
+-  // swapchain is complete when RenderLayer() returns (CopyToSwapchainImage
+-  // waits for its fence), the page's last frame was waited for
+-  // (WaitOnSyncFd), and the page only gets a slot after this.
++  // All slots are re-created at once. None is in use: DestroyIntermediateImage
++  // waits for each one's last copy (which waited for the page's writes), and
++  // the page only gets a slot after this.
+   CreateSharedImages(layer, sii);
+ }
+ 
+diff --git a/device/vr/openxr/linux/openxr_graphics_binding_vulkan.h b/device/vr/openxr/linux/openxr_graphics_binding_vulkan.h
+index b673429..51f586b 100644
+--- a/device/vr/openxr/linux/openxr_graphics_binding_vulkan.h
++++ b/device/vr/openxr/linux/openxr_graphics_binding_vulkan.h
+@@ -54,6 +54,8 @@ class DEVICE_VR_EXPORT OpenXrGraphicsBindingVulkan
+                          const gfx::RectF& right) override;
+   void OnSwapchainImageReady(OpenXrCompositionLayer& layer,
+                              gpu::SharedImageInterface* sii) override;
++  void OnSwapchainDestroying(OpenXrCompositionLayer& layer) override;
++  bool IsGraphicsDeviceLost() const override;
+   bool SupportsLayers() const override;
+   bool SupportsLayerType(OpenXrCompositionLayer::Type type) const override;
+   void ResizeSharedBuffer(OpenXrCompositionLayer& layer,
+diff --git a/device/vr/openxr/linux/openxr_vulkan_context.cc b/device/vr/openxr/linux/openxr_vulkan_context.cc
+index 02cfb95..b87f9f2 100644
+--- a/device/vr/openxr/linux/openxr_vulkan_context.cc
++++ b/device/vr/openxr/linux/openxr_vulkan_context.cc
+@@ -39,16 +39,16 @@ OpenXrVulkanContext::~OpenXrVulkanContext() {
+ 
+ void OpenXrVulkanContext::DestroyCommandPool() {
+   if (vk_device_ != VK_NULL_HANDLE) {
+-    if (vk_frame_fence_ != VK_NULL_HANDLE) {
+-      vkDestroyFence(vk_device_, vk_frame_fence_, nullptr);
++    // chromium-frame: copies are not waited for when submitted.
++    if (vk_queue_ != VK_NULL_HANDLE) {
++      vkQueueWaitIdle(vk_queue_);
+     }
+     if (vk_command_pool_ != VK_NULL_HANDLE) {
+       vkDestroyCommandPool(vk_device_, vk_command_pool_, nullptr);
+     }
+   }
+-  vk_frame_fence_ = VK_NULL_HANDLE;
++  pending_sync_fd_.reset();
+   vk_command_pool_ = VK_NULL_HANDLE;
+-  vk_command_buffer_ = VK_NULL_HANDLE;  // Freed with the pool.
+   // vk_queue_ lifetime is tied to VkDevice; nulled in DestroyVulkanState.
+ }
+ 
+@@ -328,28 +328,6 @@ bool OpenXrVulkanContext::Initialize(XrInstance instance, XrSystemId system) {
+       DestroyVulkanState();
+       return false;
+     }
+-
+-    VkCommandBufferAllocateInfo cb_ai{
+-        VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+-    cb_ai.commandPool = vk_command_pool_;
+-    cb_ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+-    cb_ai.commandBufferCount = 1;
+-    if (vkAllocateCommandBuffers(vk_device_, &cb_ai, &vk_command_buffer_) !=
+-        VK_SUCCESS) {
+-      DVLOG(1) << __func__ << " vkAllocateCommandBuffers failed";
+-      DestroyVulkanState();
+-      return false;
+-    }
+-
+-    // Create a reusable fence for fence-based submit/wait in WaitOnSyncFd and
+-    // CopyToSwapchainImage, replacing per-call vkQueueWaitIdle.
+-    VkFenceCreateInfo fence_ci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+-    if (vkCreateFence(vk_device_, &fence_ci, nullptr, &vk_frame_fence_) !=
+-        VK_SUCCESS) {
+-      DVLOG(1) << __func__ << " vkCreateFence failed";
+-      DestroyVulkanState();
+-      return false;
+-    }
+   }
+ 
+   // --- Step 9: Populate the graphics binding struct -------------------------
+@@ -743,6 +721,23 @@ base::ScopedFD OpenXrVulkanContext::ExportImageMemoryFd(
+ }
+ 
+ void OpenXrVulkanContext::DestroyIntermediateImage(IntermediateImage& image) {
++  WaitForImage(image);
++  if (image.copy_pending) {
++    // Review 3 T12: a copy may still read the image and use its command
++    // buffer and semaphore; leak them rather than free memory in use.
++    LOG(ERROR) << __func__ << ": copy not known to be done; leaking the image";
++    image = IntermediateImage();
++    return;
++  }
++  if (image.copy_fence != VK_NULL_HANDLE) {
++    vkDestroyFence(vk_device_, image.copy_fence, nullptr);
++    image.copy_fence = VK_NULL_HANDLE;
++  }
++  if (image.command_buffer != VK_NULL_HANDLE) {
++    vkFreeCommandBuffers(vk_device_, vk_command_pool_, 1,
++                         &image.command_buffer);
++    image.command_buffer = VK_NULL_HANDLE;
++  }
+   if (image.image != VK_NULL_HANDLE) {
+     vkDestroyImage(vk_device_, image.image, nullptr);
+     image.image = VK_NULL_HANDLE;
+@@ -754,7 +749,36 @@ void OpenXrVulkanContext::DestroyIntermediateImage(IntermediateImage& image) {
+   image.dma_buf_fd.reset();
+ }
+ 
++bool OpenXrVulkanContext::WaitForImage(IntermediateImage& image) {
++  if (!image.copy_pending) {
++    return true;
++  }
++  VkResult result =
++      vkWaitForFences(vk_device_, 1, &image.copy_fence, VK_TRUE, UINT64_MAX);
++  if (result != VK_SUCCESS && result != VK_ERROR_DEVICE_LOST) {
++    // Review 3 T12: not known to be done. Everything on the queue finishing
++    // covers this copy too.
++    LOG(ERROR) << __func__ << ": vkWaitForFences: " << result;
++    result = vkQueueWaitIdle(vk_queue_);
++  }
++  if (result == VK_ERROR_DEVICE_LOST) {
++    device_lost_ = true;
++  } else if (result != VK_SUCCESS) {
++    LOG(ERROR) << __func__ << ": vkQueueWaitIdle: " << result
++               << "; the copy may still run, its resources are kept";
++    return false;
++  }
++  image.copy_pending = false;
++  if (image.wait_semaphore != VK_NULL_HANDLE) {
++    vkDestroySemaphore(vk_device_, image.wait_semaphore, nullptr);
++    image.wait_semaphore = VK_NULL_HANDLE;
++  }
++  return result == VK_SUCCESS;
++}
++
+ bool OpenXrVulkanContext::WaitOnWriteFence(const IntermediateImage& image) {
++  // chromium-frame: this frame has no sync file; don't wait on a past one.
++  pending_sync_fd_.reset();
+   if (!import_fence_fd_) {
+     return false;
+   }
+@@ -798,54 +822,57 @@ bool OpenXrVulkanContext::WaitOnWriteFence(const IntermediateImage& image) {
+ }
+ 
+ bool OpenXrVulkanContext::WaitOnSyncFd(int fence_fd) {
++  pending_sync_fd_.reset();
+   if (!has_external_semaphore_fd_) {
+     return true;  // Extension not available (e.g. SwiftShader).
+   }
+ 
+   CHECK(vkImportSemaphoreFdKHR);  // Implied by has_external_semaphore_fd_.
+ 
++  // chromium-frame: the copies that read the page's images wait on it, on
++  // the GPU (TransferToSwapchainImage). The CPU used to wait here, which kept
++  // the page from starting its next frame until the GPU had finished this one.
++  pending_sync_fd_.reset(dup(fence_fd));
++  if (!pending_sync_fd_.is_valid()) {
++    DPLOG(ERROR) << __func__ << ": dup";
++    return false;
++  }
++  return true;
++}
++
++// chromium-frame: a semaphore for one copy to wait on, imported from a dup of
++// this frame's sync file; null if there is none.
++VkSemaphore OpenXrVulkanContext::ImportPendingSyncFd() {
++  if (!pending_sync_fd_.is_valid()) {
++    return VK_NULL_HANDLE;
++  }
+   VkSemaphore semaphore = VK_NULL_HANDLE;
+   VkSemaphoreCreateInfo sem_ci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+   if (vkCreateSemaphore(vk_device_, &sem_ci, nullptr, &semaphore) !=
+       VK_SUCCESS) {
+     DLOG(ERROR) << __func__ << ": vkCreateSemaphore failed";
+-    return false;
++    return VK_NULL_HANDLE;
+   }
+ 
+   // vkImportSemaphoreFdKHR takes ownership of the FD on success, so dup() --
+-  // the caller still owns the original.
++  // the frame's other copies may need it too.
+   VkImportSemaphoreFdInfoKHR import_info{
+       VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_FD_INFO_KHR};
+   import_info.semaphore = semaphore;
+   import_info.flags = VK_SEMAPHORE_IMPORT_TEMPORARY_BIT;
+   import_info.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
+-  import_info.fd = dup(fence_fd);
++  import_info.fd = dup(pending_sync_fd_.get());
+ 
+-  if (vkImportSemaphoreFdKHR(vk_device_, &import_info) != VK_SUCCESS) {
+-    close(import_info.fd);
++  if (import_info.fd < 0 ||
++      vkImportSemaphoreFdKHR(vk_device_, &import_info) != VK_SUCCESS) {
++    if (import_info.fd >= 0) {
++      close(import_info.fd);
++    }
+     vkDestroySemaphore(vk_device_, semaphore, nullptr);
+     DLOG(ERROR) << __func__ << ": vkImportSemaphoreFdKHR failed";
+-    return false;
++    return VK_NULL_HANDLE;
+   }
+-
+-  // Submit a wait on the imported semaphore so that subsequent GPU work
+-  // (the blit in CopyToSwapchainImage) does not start until the fence signals.
+-  VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+-  VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+-  submit.waitSemaphoreCount = 1;
+-  submit.pWaitSemaphores = &semaphore;
+-  submit.pWaitDstStageMask = &wait_stage;
+-
+-  // Reset and use the frame fence instead of vkQueueWaitIdle, scoping the CPU
+-  // stall to this specific submit rather than all pending queue work.
+-  vkResetFences(vk_device_, 1, &vk_frame_fence_);
+-  VkResult result = vkQueueSubmit(vk_queue_, 1, &submit, vk_frame_fence_);
+-  if (result == VK_SUCCESS) {
+-    vkWaitForFences(vk_device_, 1, &vk_frame_fence_, VK_TRUE, UINT64_MAX);
+-  }
+-
+-  vkDestroySemaphore(vk_device_, semaphore, nullptr);
+-  return result == VK_SUCCESS;
++  return semaphore;
+ }
+ 
+ bool OpenXrVulkanContext::CopyToSwapchainImage(IntermediateImage& src_image,
+@@ -899,19 +926,49 @@ bool OpenXrVulkanContext::TransferToSwapchainImage(
+     VkFilter filter,
+     bool flip_y) {
+   VkImage src = src_image.image;
+-  vkResetCommandBuffer(vk_command_buffer_, 0);
++  if (device_lost_) {
++    return false;
++  }
++  // chromium-frame: the image's previous copy (a few frames ago) must be done
++  // before its command buffer is recorded again.
++  if (!WaitForImage(src_image)) {
++    return false;  // Still pending, or the device is lost.
++  }
++  if (src_image.command_buffer == VK_NULL_HANDLE) {
++    VkCommandBufferAllocateInfo cb_ai{
++        VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
++    cb_ai.commandPool = vk_command_pool_;
++    cb_ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
++    cb_ai.commandBufferCount = 1;
++    if (vkAllocateCommandBuffers(vk_device_, &cb_ai,
++                                 &src_image.command_buffer) != VK_SUCCESS) {
++      src_image.command_buffer = VK_NULL_HANDLE;
++      return false;
++    }
++  }
++  if (src_image.copy_fence == VK_NULL_HANDLE) {
++    VkFenceCreateInfo fence_ci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
++    if (vkCreateFence(vk_device_, &fence_ci, nullptr, &src_image.copy_fence) !=
++        VK_SUCCESS) {
++      src_image.copy_fence = VK_NULL_HANDLE;
++      return false;
++    }
++  }
++  VkCommandBuffer command_buffer = src_image.command_buffer;
++  vkResetCommandBuffer(command_buffer, 0);
+ 
+   VkCommandBufferBeginInfo begin_info{
+       VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+   begin_info.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+-  if (vkBeginCommandBuffer(vk_command_buffer_, &begin_info) != VK_SUCCESS) {
++  if (vkBeginCommandBuffer(command_buffer, &begin_info) != VK_SUCCESS) {
+     return false;
+   }
+ 
+   // Transition src from its tracked layout (GENERAL: GBM imports, and
+   // exported images after ReleaseNewImageToExternal) to
+-  // TRANSFER_SRC_OPTIMAL. srcAccessMask=0 is correct because
+-  // WaitOnSyncFd already serialized the external GL writes on this queue.
++  // TRANSFER_SRC_OPTIMAL. srcAccessMask=0 is correct because the submit
++  // waits on the page's sync file (WaitOnSyncFd) or the CPU waited for the
++  // writes (WaitOnWriteFence).
+   VkImageMemoryBarrier src_barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+   src_barrier.srcAccessMask = 0;
+   src_barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+@@ -939,7 +996,7 @@ bool OpenXrVulkanContext::TransferToSwapchainImage(
+ 
+   // Batch both pre-copy transitions into one call; they share the same stages.
+   const VkImageMemoryBarrier pre_copy_barriers[] = {src_barrier, dst_barrier};
+-  vkCmdPipelineBarrier(vk_command_buffer_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
++  vkCmdPipelineBarrier(command_buffer, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                        VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0,
+                        nullptr, 2, pre_copy_barriers);
+ 
+@@ -952,7 +1009,7 @@ bool OpenXrVulkanContext::TransferToSwapchainImage(
+     blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+     blit.dstOffsets[0] = {0, flip_y ? dst_size.height() : 0, 0};
+     blit.dstOffsets[1] = {dst_size.width(), flip_y ? 0 : dst_size.height(), 1};
+-    cmd_blit_image_(vk_command_buffer_, src,
++    cmd_blit_image_(command_buffer, src,
+                     VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst,
+                     VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, filter);
+   } else {
+@@ -976,7 +1033,7 @@ bool OpenXrVulkanContext::TransferToSwapchainImage(
+     } else {
+       regions.push_back(region);
+     }
+-    vkCmdCopyImage(vk_command_buffer_, src,
++    vkCmdCopyImage(command_buffer, src,
+                    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst,
+                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, regions.size(),
+                    regions.data());
+@@ -989,7 +1046,7 @@ bool OpenXrVulkanContext::TransferToSwapchainImage(
+     dst_barrier.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT;
+     dst_barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+     dst_barrier.newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+-    vkCmdPipelineBarrier(vk_command_buffer_, VK_PIPELINE_STAGE_TRANSFER_BIT,
++    vkCmdPipelineBarrier(command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                          VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0,
+                          nullptr, 0, nullptr, 1, &dst_barrier);
+   }
+@@ -1003,25 +1060,57 @@ bool OpenXrVulkanContext::TransferToSwapchainImage(
+   // chromium-frame: and release it back for the page's next frame.
+   src_barrier.srcQueueFamilyIndex = binding_.queueFamilyIndex;
+   src_barrier.dstQueueFamilyIndex = ExternalQueueFamily();
+-  vkCmdPipelineBarrier(vk_command_buffer_, VK_PIPELINE_STAGE_TRANSFER_BIT,
++  vkCmdPipelineBarrier(command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                        VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 0,
+                        nullptr, 1, &src_barrier);
+ 
+-  if (vkEndCommandBuffer(vk_command_buffer_) != VK_SUCCESS) {
++  if (vkEndCommandBuffer(command_buffer) != VK_SUCCESS) {
+     return false;
+   }
+ 
+-  // Submit with the frame fence instead of vkQueueWaitIdle, scoping the
+-  // CPU stall to this specific submit.
++  // chromium-frame: submit without waiting. OpenXR only needs the work
++  // submitted to the session's queue before xrReleaseSwapchainImage, and the
++  // runtime orders its reads after it. The page can start its next frame
++  // while this one renders.
++  VkSemaphore wait_semaphore = ImportPendingSyncFd();
++  if (pending_sync_fd_.is_valid() && wait_semaphore == VK_NULL_HANDLE) {
++    return false;  // Can't order the copy after the page's writes.
++  }
++  // Review 3 T2: TOP_OF_PIPE as the wait's destination stage blocks every
++  // stage of the batch, so the source's layout transition (barrier source
++  // stage TOP_OF_PIPE) also waits for the page's writes. TRANSFER only held
++  // back the copy, not the transition.
++  VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+   VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
++  if (wait_semaphore != VK_NULL_HANDLE) {
++    submit.waitSemaphoreCount = 1;
++    submit.pWaitSemaphores = &wait_semaphore;
++    submit.pWaitDstStageMask = &wait_stage;
++  }
+   submit.commandBufferCount = 1;
+-  submit.pCommandBuffers = &vk_command_buffer_;
+-  vkResetFences(vk_device_, 1, &vk_frame_fence_);
+-  VkResult result = vkQueueSubmit(vk_queue_, 1, &submit, vk_frame_fence_);
+-  if (result != VK_SUCCESS) {
++  submit.pCommandBuffers = &command_buffer;
++  VkResult result = vkResetFences(vk_device_, 1, &src_image.copy_fence);
++  if (result == VK_SUCCESS) {
++    result = vkQueueSubmit(vk_queue_, 1, &submit, src_image.copy_fence);
++  }
++  if (result != VK_SUCCESS && result != VK_ERROR_DEVICE_LOST) {
++    // Review 3 T12: nothing was submitted (or the fence could not be reset).
++    if (wait_semaphore != VK_NULL_HANDLE) {
++      vkDestroySemaphore(vk_device_, wait_semaphore, nullptr);
++    }
++    return false;
++  }
++  // Review 3 T12: after VK_ERROR_DEVICE_LOST the submit may have happened;
++  // its resources live until WaitForImage, which treats the lost device as
++  // done.
++  src_image.copy_pending = true;
++  // Destroyed once the copy that waited on it is done (WaitForImage).
++  src_image.wait_semaphore = wait_semaphore;
++  if (result == VK_ERROR_DEVICE_LOST) {
++    LOG(ERROR) << __func__ << ": vkQueueSubmit: device lost";
++    device_lost_ = true;
+     return false;
+   }
+-  vkWaitForFences(vk_device_, 1, &vk_frame_fence_, VK_TRUE, UINT64_MAX);
+ 
+   // Record the new layout for next frame's barrier.
+   src_image.current_layout = VK_IMAGE_LAYOUT_GENERAL;
+diff --git a/device/vr/openxr/linux/openxr_vulkan_context.h b/device/vr/openxr/linux/openxr_vulkan_context.h
+index d84f62a..9a121ad 100644
+--- a/device/vr/openxr/linux/openxr_vulkan_context.h
++++ b/device/vr/openxr/linux/openxr_vulkan_context.h
+@@ -41,6 +41,15 @@ class DEVICE_VR_EXPORT OpenXrVulkanContext {
+     // (LINEAR, or the imported DMA-BUF's DRM modifier), for the blit checks
+     // in ScaleToSwapchainImage().
+     VkFormatFeatureFlags format_features = 0;
++    // chromium-frame: the copy out of this image: its command buffer, the
++    // fence it signals, and the page-done semaphore it waited on, kept until
++    // the fence signals. Each image has its own, so a frame's copy is never
++    // waited for on the CPU; WaitForImage() waits before the image is drawn
++    // into again or destroyed.
++    VkCommandBuffer command_buffer = VK_NULL_HANDLE;
++    VkFence copy_fence = VK_NULL_HANDLE;
++    VkSemaphore wait_semaphore = VK_NULL_HANDLE;
++    bool copy_pending = false;
+   };
+ 
+   OpenXrVulkanContext();
+@@ -88,11 +97,27 @@ class DEVICE_VR_EXPORT OpenXrVulkanContext {
+   // Exports the image's VkDeviceMemory as a DMA-BUF FD; invalid on failure.
+   base::ScopedFD ExportImageMemoryFd(const IntermediateImage& image);
+ 
+-  // Destroys the image and frees its memory; safe on already-null handles.
++  // Destroys the image and frees its memory, after its last copy finished;
++  // safe on already-null handles.
+   void DestroyIntermediateImage(IntermediateImage& image);
+ 
+-  // Blocks queue submission until the sync-file FD signals, then waits for the
+-  // submit to complete. The FD is borrowed (dup'ed internally). Returns true
++  // chromium-frame: waits until the last copy out of `image` finished, so it
++  // can be drawn into or destroyed. Usually long done: the image's swapchain
++  // slot comes back only after the runtime has displayed it. Review 3 T12:
++  // the copy counts as finished only on VK_SUCCESS or a lost device (then
++  // nothing runs any more); if the fence wait fails otherwise it waits for
++  // the queue, and if that fails too the copy stays pending, its resources
++  // are kept and this returns false.
++  bool WaitForImage(IntermediateImage& image);
++
++  // chromium-frame: a Vulkan call returned VK_ERROR_DEVICE_LOST. No copy is
++  // submitted after that; the render loop ends the session
++  // (OpenXrGraphicsBinding::IsGraphicsDeviceLost()).
++  bool device_lost() const { return device_lost_; }
++
++  // Makes this frame's copies (CopyToSwapchainImage/ScaleToSwapchainImage)
++  // wait on the GPU until the sync-file FD signals; the CPU does not wait
++  // (chromium-frame). The FD is borrowed (dup'ed internally). Returns true
+   // when there is nothing to wait on (no semaphore-FD extension).
+   bool WaitOnSyncFd(int fence_fd);
+ 
+@@ -101,7 +126,9 @@ class DEVICE_VR_EXPORT OpenXrVulkanContext {
+   // Linux 6.0) or imported (no VK_KHR_external_fence_fd).
+   bool WaitOnWriteFence(const IntermediateImage& image);
+ 
+-  // Records and submits the src -> dst blit and waits for it. dst must be an
++  // Records and submits the src -> dst blit without waiting for it
++  // (chromium-frame): OpenXR only needs it submitted to the session's queue
++  // before the image is released. dst must be an
+   // OpenXR swapchain image: it is left in COLOR_ATTACHMENT_OPTIMAL as
+   // xrReleaseSwapchainImage expects; src returns to GENERAL for the next frame.
+   // With `flip_y`, the rows are copied in reverse order.
+@@ -147,7 +174,11 @@ class DEVICE_VR_EXPORT OpenXrVulkanContext {
+   // ExternalQueueFamily(), as every copy leaves it. Waits for the submit.
+   bool ReleaseNewImageToExternal(IntermediateImage& image);
+ 
+-  // Cleans up the command pool and command buffer.
++  // chromium-frame: imports a semaphore from pending_sync_fd_ for one copy to
++  // wait on; VK_NULL_HANDLE if there is none (or the import failed).
++  VkSemaphore ImportPendingSyncFd();
++
++  // Cleans up the command pool (after waiting for the queue).
+   void DestroyCommandPool();
+ 
+   // Cleans up all Vulkan resources (VkDevice, VkInstance) if they were created.
+@@ -185,14 +216,18 @@ class DEVICE_VR_EXPORT OpenXrVulkanContext {
+   // ScaleToSwapchainImage() logged that the blit is unsupported.
+   bool logged_no_blit_ = false;
+ 
+-  // Queue, command pool, command buffer, and submit fence for
+-  // CopyToSwapchainImage blits.
++  // Queue and command pool for CopyToSwapchainImage blits; each intermediate
++  // image has its own command buffer and fence from this pool
++  // (chromium-frame).
+   VkQueue vk_queue_ = VK_NULL_HANDLE;
+   VkCommandPool vk_command_pool_ = VK_NULL_HANDLE;
+-  VkCommandBuffer vk_command_buffer_ = VK_NULL_HANDLE;
+-  // Reusable fence for GPU-synchronized submit/wait. Replaces per-call
+-  // vkQueueWaitIdle, scoping the CPU stall to the specific submit.
+-  VkFence vk_frame_fence_ = VK_NULL_HANDLE;
++  // chromium-frame: the page-done sync file from WaitOnSyncFd. Every copy of
++  // the frame (one per layer) imports its own semaphore from a dup of it: a
++  // semaphore can be waited on once, and a later submit on the queue is not
++  // ordered after an earlier submit's semaphore wait.
++  base::ScopedFD pending_sync_fd_;
++  // chromium-frame: see device_lost().
++  bool device_lost_ = false;
+ 
+   // Maximum texture dimensions queried from VkPhysicalDeviceLimits.
+   // Defaults to 4096 until Initialize() queries the real value.
+diff --git a/device/vr/openxr/openxr_composition_layer.cc b/device/vr/openxr/openxr_composition_layer.cc
+index 0710f20..138db65 100644
+--- a/device/vr/openxr/openxr_composition_layer.cc
++++ b/device/vr/openxr/openxr_composition_layer.cc
+@@ -154,6 +154,7 @@ void OpenXrCompositionLayer::DestroySwapchain(gpu::SharedImageInterface* sii) {
+   }
+ 
+   if (color_swapchain_) {
++    graphics_binding_->OnSwapchainDestroying(*this);
+     xrDestroySwapchain(color_swapchain_);
+     color_swapchain_ = XR_NULL_HANDLE;
+   }
+diff --git a/device/vr/openxr/openxr_graphics_binding.h b/device/vr/openxr/openxr_graphics_binding.h
+index 15ecefd..027e06c 100644
+--- a/device/vr/openxr/openxr_graphics_binding.h
++++ b/device/vr/openxr/openxr_graphics_binding.h
+@@ -139,6 +139,16 @@ class OpenXrGraphicsBinding {
+   virtual void OnSwapchainImageReady(OpenXrCompositionLayer& layer,
+                                      gpu::SharedImageInterface* sii) = 0;
+ 
++  // chromium-frame: called before `layer`'s swapchain is destroyed (also when
++  // the session ends). OpenXR requires all GPU work that uses the swapchain's
++  // images to have finished by then, so bindings that don't wait for their
++  // copies into it must wait here.
++  virtual void OnSwapchainDestroying(OpenXrCompositionLayer& layer) {}
++
++  // chromium-frame: the binding's own graphics device is lost; the render
++  // loop then ends the session (nothing can be presented any more).
++  virtual bool IsGraphicsDeviceLost() const { return false; }
++
+   // Return if the graphics binding supports multiple XR layers.
+   virtual bool SupportsLayers() const = 0;
+ 
+diff --git a/device/vr/openxr/openxr_render_loop.cc b/device/vr/openxr/openxr_render_loop.cc
+index 4204561..3fae4e4 100644
+--- a/device/vr/openxr/openxr_render_loop.cc
++++ b/device/vr/openxr/openxr_render_loop.cc
+@@ -513,6 +513,13 @@ void OpenXrRenderLoop::MaybeCompositeAndSubmit(
+ 
+   TRACE_EVENT_END("xr", "success", copy_successful && submit_successful);
+ 
++  // chromium-frame (review 3 T12): the binding's Vulkan device was lost
++  // (Linux, copies not waited for on the CPU); end the session.
++  if (graphics_binding_->IsGraphicsDeviceLost()) {
++    ExitPresent(ExitXrPresentReason::kSubmitFrameFailed);
++    return;
++  }
++
+   if (copy_successful && !submit_successful) {
+     ExitPresent(ExitXrPresentReason::kSubmitFrameFailed);
+     // ExitPresent() clears pending_frame_, so return here to avoid

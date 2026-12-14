@@ -1,0 +1,289 @@
+chromium-frame 0037: OpenXR (Linux): keep Steam Frame controllers steady through the Steam menu
+
+What: FramePlayer's 0017, ported as it is, limited to the Steam Frame on
+Linux, with one addition. A hand counts as a Steam Frame hand on Linux
+(OpenXrController::MayBeSteamFrame()) when BUILDFLAG(IS_LINUX) is set, the
+runtime offers XR_VALVE_frame_controller_interaction, and the hand created
+its Frame actions (0035). Every other controller, runtime and platform runs
+the stock 159 code.
+- GetDescription() reports such a hand only after the runtime has reported
+  an interaction profile for it (0017). This is the one part that cannot
+  depend on the profile being Frame, because no profile is known yet.
+- UpdateInteractionProfile(): if the profile disappears from a source that
+  was reported live as kValveFrame, the source keeps its kValveFrame
+  profile and description (0017, limited to the Frame). "Disappears" means
+  only an absent profile: no path from the runtime and no hand-tracker
+  profile. Any other profile, known or unknown, is another controller on
+  that hand. It ends the Frame eligibility, and its samples take the stock
+  159 path; the deadline is cleared whenever the hand is not eligible.
+- OpenXRInputHelper::GetInputState(): a source last reported live as a
+  Steam Frame controller (OnReportedLive(), reported_live_valve_frame()) is
+  kept, unpressed, while its actions are inactive (0017). The 2 s deadline
+  is checked first, before a returning sample is accepted. At 2 s or later
+  (>=) the source is skipped for that frame and its description is dropped
+  (DropDescription()), so the page sees it removed. On return it is
+  described afresh. In 0017 the deadline was > 2 s, checked after the
+  sample, and the description was kept.
+- The one addition to 0017: on every frame while a source is kept, select
+  and squeeze are reported as neither pressed nor clicked, and both latches
+  are cleared. Blink then ends a held select or squeeze as cancelled
+  (selectend / squeezeend, no select / squeeze event), and nothing fires
+  when the controller comes back. In 0017 the trigger latch produced a
+  select (a click) on the first kept frame, and the squeeze latch produced
+  one on return.
+As in 0017, a kept source's gamepad is null (it has no active trigger), so
+0036's X/Y copy skips it, and its hand-tracking data is still requested.
+Why: SteamVR on the Frame briefly reports no interaction profile, and makes
+the controllers' actions inactive, at session start and when the Steam menu
+takes the controllers. Stock Chromium followed each step: it reported a
+source without profiles, re-described it a moment later, and dropped it as
+"not connected". Blink treats each of those as a source removed and a new
+one added. Video players that build controller / hand models per source
+then drew a second set next to a stale first one, and models froze across
+the view after the Steam menu. The community Chromium XR 157 build carries
+FramePlayer 0017.
+Known residual behaviour, the same as the 157 build; not fixed here:
+- Blink still re-creates each controller's input source around the Steam
+  menu. The gamepad disappears while the actions are inactive and comes
+  back afterwards, and XRInputSource::InvalidatesSameObject treats a
+  gamepad that appears or disappears as a new source.
+- A button held across the menu may be seen as a new press on return: its
+  gesture was cancelled when the menu took the controllers, and Blink sees
+  it pressed again.
+- Within that scope, on Linux SteamVR with the Frame extension, a
+  controller that is not a Frame also waits for its profile before it is
+  first described. The profile is not known at that point.
+Tests: none automatic. The fake OpenXR runtime does not offer the Frame
+extension, so none of this runs in the browser tests, which are unchanged
+(webxr_vr_input_browser_test.cc is untouched) and run the stock paths.
+Checked on the headset only: tools/test-xr/run.py --variants input, and the
+Steam menu with a button held.
+Origin: port to 159 of FramePlayer's
+docs/webxr/patches/0017-xr-keep-WebXR-controllers-steady-through-the-Steam-menu.patch
+(https://github.com/yellkell/frameplayer, commit
+973ad060fb8d03a6c85a64b4221b72ba4a18b128; MIT or Apache-2.0, used under
+MIT, notice in patches/LICENSES/). A faithful port. Differences from 0017:
+the Linux/Frame scope; another controller on the same hand ends the keep
+(above); the flag that marks a source reported live as a Frame; the expiry;
+the release without a click.
+
+diff --git a/device/vr/openxr/openxr_controller.cc b/device/vr/openxr/openxr_controller.cc
+index 95d3a21..ec6af29 100644
+--- a/device/vr/openxr/openxr_controller.cc
++++ b/device/vr/openxr/openxr_controller.cc
+@@ -12,6 +12,7 @@
+ #include "base/logging.h"
+ #include "base/notreached.h"
+ #include "base/strings/string_util.h"
++#include "build/build_config.h"
+ #include "device/gamepad/public/cpp/gamepad.h"
+ #include "device/vr/openxr/openxr_extension_helper.h"
+ #include "device/vr/openxr/openxr_interaction_profile_paths.h"
+@@ -439,6 +440,18 @@ mojom::XRInputSourceDescriptionPtr OpenXrController::GetDescription(
+     if (XR_FAILED(UpdateInteractionProfile())) {
+       return nullptr;
+     }
++    // Steam Frame (FramePlayer 0017): until the runtime reports an interaction
++    // profile (at session start, and after the session loses focus to the
++    // Steam menu) the source would have no profiles. Pages build their hand /
++    // controller models from the profiles: a source announced without them and
++    // re-announced a moment later with them made pages build a second set of
++    // models next to a stale first one. Report the source only once its
++    // profile is known. Scoped to Linux with the Frame actions; the profile
++    // itself is not known yet here.
++    if (MayBeSteamFrame() &&
++        interaction_profile_ == mojom::OpenXrInteractionProfileType::kInvalid) {
++      return nullptr;
++    }
+     description_ = device::mojom::XRInputSourceDescription::New();
+     description_->handedness = GetHandness();
+     description_->target_ray_mode = GetTargetRayMode();
+@@ -653,9 +666,32 @@ XrResult OpenXrController::UpdateInteractionProfile() {
+     }
+   }
+ 
++  // Steam Frame (0037): only an absent profile (no path, no hand tracker)
++  // means a Frame went quiet. Any other profile, known or not, is another
++  // controller on this hand, which is no longer a kept Frame.
++  const bool profile_absent =
++      interaction_profile_state.interactionProfile == XR_NULL_PATH &&
++      interaction_profile_ == mojom::OpenXrInteractionProfileType::kInvalid;
++  if (!profile_absent && interaction_profile_ !=
++                             mojom::OpenXrInteractionProfileType::kValveFrame) {
++    reported_live_valve_frame_ = false;
++  }
++
+   if (description_) {
+-    description_->profiles = path_helper_->GetInputProfiles(
+-        interaction_profile_, hand_joints_enabled_);
++    if (profile_absent &&
++        old_interaction_profile ==
++            mojom::OpenXrInteractionProfileType::kValveFrame &&
++        reported_live_valve_frame_) {
++      // Steam Frame (FramePlayer 0017): SteamVR drops the profile for a moment
++      // when its menu takes the controllers. Keep the source exactly as it
++      // was: a changed description is a new input source to the page, which
++      // then builds a second set of hand / controller models next to the
++      // first. Poses aren't reported while the session is blurred anyway.
++      interaction_profile_ = old_interaction_profile;
++    } else {
++      description_->profiles = path_helper_->GetInputProfiles(
++          interaction_profile_, hand_joints_enabled_);
++    }
+   }
+ 
+   DVLOG(1) << __func__ << ": controller type=" << GetStringFromType(type_)
+@@ -667,6 +703,21 @@ XrResult OpenXrController::UpdateInteractionProfile() {
+   return XR_SUCCESS;
+ }
+ 
++bool OpenXrController::MayBeSteamFrame() const {
++  return BUILDFLAG(IS_LINUX) && has_valve_frame_actions_;
++}
++
++void OpenXrController::OnReportedLive() {
++  reported_live_valve_frame_ =
++      MayBeSteamFrame() &&
++      interaction_profile_ == mojom::OpenXrInteractionProfileType::kValveFrame;
++}
++
++void OpenXrController::DropDescription() {
++  description_ = nullptr;
++  reported_live_valve_frame_ = false;
++}
++
+ bool OpenXrController::IsHandTrackingEnabled() const {
+   return hand_joints_enabled_ && hand_tracker_;
+ }
+diff --git a/device/vr/openxr/openxr_controller.h b/device/vr/openxr/openxr_controller.h
+index c6abd2f..a1994c0 100644
+--- a/device/vr/openxr/openxr_controller.h
++++ b/device/vr/openxr/openxr_controller.h
+@@ -72,6 +72,15 @@ class OpenXrController {
+     return interaction_profile_;
+   }
+ 
++  // Steam Frame, keeping the controllers through the Steam menu (0037).
++  // Called after this hand was reported to the page with live input.
++  void OnReportedLive();
++  // True if the last live report was a Steam Frame controller on Linux: only
++  // such a source is kept while its actions are inactive.
++  bool reported_live_valve_frame() const { return reported_live_valve_frame_; }
++  // Forgets the description (and the above): the hand is described afresh.
++  void DropDescription();
++
+   XrSpace GetInputSpace(mojom::XRInputSourceSpaceType space_type) const;
+ 
+   std::optional<gfx::Transform> GetMojoFromGripTransform(
+@@ -95,6 +104,10 @@ class OpenXrController {
+   XrResult InitializeControllerActions();
+   XrResult InitializeControllerSpaces();
+ 
++  // Linux, the runtime offers the Steam Frame profile and this hand has its
++  // actions: the only case where 0037 changes anything.
++  bool MayBeSteamFrame() const;
++
+   // Every profile the runtime supports except the Steam Frame's, or with
+   // `valve_frame_only` only the Frame's.
+   XrResult SuggestBindings(
+@@ -198,6 +211,8 @@ class OpenXrController {
+   raw_ptr<const OpenXrExtensionHelper> extension_helper_;
+   bool hand_joints_enabled_ = false;
+   bool has_valve_frame_actions_ = false;
++  // See reported_live_valve_frame().
++  bool reported_live_valve_frame_ = false;
+ };
+ 
+ }  // namespace device
+diff --git a/device/vr/openxr/openxr_input_helper.cc b/device/vr/openxr/openxr_input_helper.cc
+index 1d75d6e..6ec0c50 100644
+--- a/device/vr/openxr/openxr_input_helper.cc
++++ b/device/vr/openxr/openxr_input_helper.cc
+@@ -192,6 +192,37 @@ std::vector<mojom::XRInputSourceStatePtr> OpenXRInputHelper::GetInputState(
+     std::optional<GamepadButton> squeeze_button =
+         controller->GetButton(OpenXrButtonType::kSqueeze);
+ 
++    // Steam Frame (FramePlayer 0017): SteamVR makes a controller's actions
++    // inactive for a moment when its menu takes the controllers, just before
++    // the session loses focus. A Steam Frame controller the page has with live
++    // input stays (unpressed) for less than 2 s, so the page doesn't see it
++    // removed and re-added (a second set of models); while the session is
++    // blurred Blink ignores input anyway. At 2 s it is dropped, even if its
++    // input is back in that frame, and described afresh the next frame.
++    OpenXrControllerState& cs = controller_states_[i];
++    bool retained = false;
++    if (controller->reported_live_valve_frame()) {
++      const base::TimeTicks now = base::TimeTicks::Now();
++      if (!cs.inactive_since.is_null() &&
++          now - cs.inactive_since >= base::Seconds(2)) {
++        cs.inactive_since = base::TimeTicks();
++        controller->DropDescription();
++        continue;
++      }
++      if (!primary_button) {
++        if (cs.inactive_since.is_null()) {
++          cs.inactive_since = now;
++        }
++        retained = true;
++        primary_button = GamepadButton();
++      } else {
++        cs.inactive_since = base::TimeTicks();
++      }
++    } else {
++      // Not (or no longer) a kept Frame: stock 159 handling, no deadline.
++      cs.inactive_since = base::TimeTicks();
++    }
++
+     // Having a trigger button is the minimum for an webxr input.
+     // No trigger button indicates input is not connected.
+     if (!primary_button) {
+@@ -225,6 +256,17 @@ std::vector<mojom::XRInputSourceStatePtr> OpenXRInputHelper::GetInputState(
+       controller_states_[i].squeeze_button_pressed =
+           state->primary_squeeze_pressed;
+     }
++    if (retained) {
++      // Not in FramePlayer 0017: while kept, select and squeeze are released
++      // without a click (Blink ends a held one as cancelled, with no select /
++      // squeeze event) and forgotten, so neither fires on return.
++      state->primary_input_pressed = false;
++      state->primary_input_clicked = false;
++      state->primary_squeeze_pressed = false;
++      state->primary_squeeze_clicked = false;
++      cs.primary_button_pressed = false;
++      cs.squeeze_button_pressed = false;
++    }
+ 
+     state->gamepad = controller->GetWebXRGamepad();
+     if (state->gamepad && controller->interaction_profile() ==
+@@ -238,6 +280,9 @@ std::vector<mojom::XRInputSourceStatePtr> OpenXRInputHelper::GetInputState(
+     state->hand_tracking_data = controller->GetHandTrackingData();
+ 
+     input_states.push_back(std::move(state));
++    if (!retained) {
++      controller->OnReportedLive();
++    }
+   }
+ 
+   // Quest compatibility for the Steam Frame: its X/Y are on the right
+diff --git a/device/vr/openxr/openxr_input_helper.h b/device/vr/openxr/openxr_input_helper.h
+index dbf5538..4de5bd1 100644
+--- a/device/vr/openxr/openxr_input_helper.h
++++ b/device/vr/openxr/openxr_input_helper.h
+@@ -10,6 +10,7 @@
+ #include <optional>
+ #include <vector>
+ 
++#include "base/time/time.h"
+ #include "device/vr/openxr/openxr_controller.h"
+ #include "device/vr/openxr/openxr_interaction_profiles.h"
+ #include "device/vr/public/mojom/vr_service.mojom-forward.h"
+@@ -83,6 +84,9 @@ class OpenXRInputHelper {
+     OpenXrController controller;
+     bool primary_button_pressed;
+     bool squeeze_button_pressed;
++    // When a reported Steam Frame controller's actions went inactive (null
++    // when active).
++    base::TimeTicks inactive_since;
+   };
+   std::array<OpenXrControllerState,
+              static_cast<size_t>(OpenXrHandednessType::kCount)>

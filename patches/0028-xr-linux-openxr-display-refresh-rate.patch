@@ -1,0 +1,279 @@
+chromium-frame 0028: WebXR on Linux OpenXR: log the display refresh rate
+
+What: on Linux the OpenXR instance enables XR_FB_display_refresh_rate when
+the runtime offers it (SteamVR on the Frame does). xrEnumerateDisplay-
+RefreshRatesFB and xrGetDisplayRefreshRateFB are loaded into their own
+OpenXrDisplayRefreshRateMethods (through locals, not written into the const
+OpenXrExtensionMethods), only on Linux and only when the runtime lists the
+extension. After xrCreateSession the XR process logs, at WARNING and once
+per session, the rates the runtime lists and the current rate:
+  "WebXR display refresh rates: [<r1>, ...] Hz (enumerate <res>),
+   current <r> Hz (get <res>)"
+and every XR_TYPE_EVENT_DATA_DISPLAY_REFRESH_RATE_CHANGED_FB as
+  "WebXR display refresh rate changed: <from> -> <to> Hz".
+Nothing is requested. Elsewhere (Windows, Android) nothing runs or logs.
+Why read-only: build 2 showed that SteamVR on the Frame lists exactly one
+rate per session, the display's rate at that moment ([144.00] from idle,
+[90.00] right after another session), and refuses any other request.
+SteamVR chooses the rate itself from the per-application setting
+preferredRefreshRate of the app's key (steam.app.<SteamAppId>, or
+system.generated.openxr.<app name> <major>. outside Steam), see NOTES.md.
+The earlier --webxr-display-refresh-rate switch and put-back logic are
+gone with it. The log line stays
+because it records in every user log what the session ran at, and shows at
+once if a SteamVR update starts listing more rates (then the request path
+of the earlier version can come back).
+Frame timing: nothing to change. OpenXrApiWrapper reads predictedDisplayTime
+from every xrWaitFrame, the render loop passes it per frame as
+XRFrameData::time_delta, and Blink derives frame times from it; nothing
+caches a frame interval.
+Origin: new for chromium-frame.
+
+diff --git a/device/vr/openxr/openxr_api_wrapper.cc b/device/vr/openxr/openxr_api_wrapper.cc
+index b7a6bd8..d2f2c78 100644
+--- a/device/vr/openxr/openxr_api_wrapper.cc
++++ b/device/vr/openxr/openxr_api_wrapper.cc
+@@ -9,6 +9,7 @@
+ #include <algorithm>
+ #include <array>
+ #include <cmath>
++#include <string>
+ #include <type_traits>
+ 
+ #include "base/check.h"
+@@ -16,9 +17,11 @@
+ #include "base/functional/callback_helpers.h"
+ #include "base/notreached.h"
+ #include "base/numerics/angle_conversions.h"
++#include "base/strings/stringprintf.h"
+ #include "base/task/single_thread_task_runner.h"
+ #include "base/trace_event/trace_event.h"
+ #include "base/trace_event/typed_macros.h"
++#include "build/build_config.h"
+ #include "components/viz/common/gpu/context_provider.h"
+ #include "device/vr/openxr/openxr_extension_helper.h"
+ #include "device/vr/openxr/openxr_graphics_binding.h"
+@@ -678,6 +681,7 @@ XrResult OpenXrApiWrapper::InitSession(
+   max_layer_count_ = system_properties.graphicsProperties.maxLayerCount;
+ 
+   RETURN_IF_XR_FAILED(CreateSession());
++  ReadDisplayRefreshRates();  // chromium-frame
+   RETURN_IF_XR_FAILED(
+       CreateSpace(XR_REFERENCE_SPACE_TYPE_LOCAL, &local_space_));
+   RETURN_IF_XR_FAILED(CreateSpace(XR_REFERENCE_SPACE_TYPE_VIEW, &view_space_));
+@@ -1060,6 +1064,58 @@ XrResult OpenXrApiWrapper::StopSession() {
+   return xrEndSession(session_);
+ }
+ 
++namespace {
++// chromium-frame: XR_FB_display_refresh_rate helpers.
++std::string RateToString(float rate) {
++  return base::StringPrintf("%.2f", rate);
++}
++
++std::string RatesToString(const std::vector<float>& rates) {
++  std::string out;
++  for (float rate : rates) {
++    if (!out.empty()) {
++      out += ", ";
++    }
++    out += RateToString(rate);
++  }
++  return out;
++}
++}  // namespace
++
++void OpenXrApiWrapper::ReadDisplayRefreshRates() {
++  if (!extension_helper_) {
++    return;
++  }
++  const OpenXrDisplayRefreshRateMethods& methods =
++      extension_helper_->DisplayRefreshRateMethods();
++  if (!methods.IsAvailable()) {
++#if BUILDFLAG(IS_LINUX)
++    LOG(WARNING) << "WebXR display refresh rate: XR_FB_display_refresh_rate "
++                    "not available";
++#endif
++    return;
++  }
++  // SteamVR on the Steam Frame (2026-12) lists only the display's rate at that
++  // moment and chooses the rate per application itself (per-app settings), so
++  // this is a record of what the session runs at, not a choice.
++  std::vector<float> rates;
++  uint32_t count = 0;
++  XrResult result =
++      methods.xrEnumerateDisplayRefreshRatesFB(session_, 0, &count, nullptr);
++  if (XR_SUCCEEDED(result) && count > 0) {
++    rates.resize(count);
++    result = methods.xrEnumerateDisplayRefreshRatesFB(session_, count, &count,
++                                                      rates.data());
++    rates.resize(XR_SUCCEEDED(result) ? count : 0);
++  }
++  float current = 0.0f;
++  const XrResult get_result =
++      methods.xrGetDisplayRefreshRateFB(session_, &current);
++  LOG(WARNING) << "WebXR display refresh rates: [" << RatesToString(rates)
++               << "] Hz (enumerate " << result << "), current "
++               << RateToString(current) << " Hz (get " << get_result << ")";
++}
++
+ XrResult OpenXrApiWrapper::BeginFrame() {
+   TRACE_EVENT0("xr", "BeginFrame");
+   DCHECK(HasSession());
+@@ -1658,6 +1714,18 @@ XrResult OpenXrApiWrapper::ProcessEvents() {
+             reinterpret_cast<const XrEventDataSpatialDiscoveryRecommendedEXT*>(
+                 &event_data));
+       }
++#if BUILDFLAG(IS_LINUX)
++    } else if (event_data.type ==
++               XR_TYPE_EVENT_DATA_DISPLAY_REFRESH_RATE_CHANGED_FB) {
++      // chromium-frame: logged; frame timing follows by itself (every
++      // xrWaitFrame returns the new predicted display time and period).
++      const auto* changed =
++          reinterpret_cast<const XrEventDataDisplayRefreshRateChangedFB*>(
++              &event_data);
++      LOG(WARNING) << "WebXR display refresh rate changed: "
++                   << RateToString(changed->fromDisplayRefreshRate) << " -> "
++                   << RateToString(changed->toDisplayRefreshRate) << " Hz";
++#endif  // BUILDFLAG(IS_LINUX)
+     } else if (event_data.type ==
+                XR_TYPE_EVENT_DATA_VISIBILITY_MASK_CHANGED_KHR) {
+       auto* mask_changed_event =
+diff --git a/device/vr/openxr/openxr_api_wrapper.h b/device/vr/openxr/openxr_api_wrapper.h
+index 8f80c88..a27d9d1 100644
+--- a/device/vr/openxr/openxr_api_wrapper.h
++++ b/device/vr/openxr/openxr_api_wrapper.h
+@@ -187,6 +187,11 @@ class OpenXrApiWrapper {
+   // READY again, e.g. when the app is resumed, and BeginSession() then runs it
+   // again.
+   XrResult StopSession();
++
++  // chromium-frame: XR_FB_display_refresh_rate (Linux only, see
++  // OpenXrDisplayRefreshRateMethods). After xrCreateSession: logs the rates the
++  // runtime lists and the current rate (WARNING, once per session).
++  void ReadDisplayRefreshRates();
+   XrResult UpdateSecondaryViewConfigStates(
+       const std::vector<XrSecondaryViewConfigurationStateMSFT>& states);
+   XrResult UpdateViewConfigurations();
+diff --git a/device/vr/openxr/openxr_extension_helper.cc b/device/vr/openxr/openxr_extension_helper.cc
+index d495fc8..a030c76 100644
+--- a/device/vr/openxr/openxr_extension_helper.cc
++++ b/device/vr/openxr/openxr_extension_helper.cc
+@@ -64,6 +64,43 @@ bool IsSceneUnderstandingFeature(mojom::XRSessionFeature feature) {
+          feature == device::mojom::XRSessionFeature::HIT_TEST ||
+          feature == device::mojom::XRSessionFeature::PLANE_DETECTION;
+ }
++
++// chromium-frame: XR_FB_display_refresh_rate, see
++// OpenXrDisplayRefreshRateMethods. Each pointer goes through a local; the
++// result is both or neither.
++#if BUILDFLAG(IS_LINUX)
++template <typename Fn>
++bool LoadInstanceFunction(XrInstance instance, const char* name, Fn& out) {
++  PFN_xrVoidFunction function = nullptr;
++  if (XR_FAILED(xrGetInstanceProcAddr(instance, name, &function)) ||
++      !function) {
++    return false;
++  }
++  out = reinterpret_cast<Fn>(function);
++  return true;
++}
++#endif  // BUILDFLAG(IS_LINUX)
++
++OpenXrDisplayRefreshRateMethods LoadDisplayRefreshRateMethods(
++    XrInstance instance,
++    const OpenXrExtensionEnumeration* extension_enumeration) {
++  OpenXrDisplayRefreshRateMethods methods;
++#if BUILDFLAG(IS_LINUX)
++  if (!extension_enumeration ||
++      !extension_enumeration->ExtensionSupported(
++          XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME)) {
++    return methods;
++  }
++  if (!LoadInstanceFunction(instance, "xrEnumerateDisplayRefreshRatesFB",
++                            methods.xrEnumerateDisplayRefreshRatesFB) ||
++      !LoadInstanceFunction(instance, "xrGetDisplayRefreshRateFB",
++                            methods.xrGetDisplayRefreshRateFB)) {
++    return OpenXrDisplayRefreshRateMethods();
++  }
++#endif
++  return methods;
++}
++
+ }  // namespace
+ 
+ bool OpenXrExtensionHelper::HasSceneUnderstandingFeatures(
+@@ -121,7 +158,9 @@ OpenXrExtensionHelper::~OpenXrExtensionHelper() = default;
+ OpenXrExtensionHelper::OpenXrExtensionHelper(
+     XrInstance instance,
+     const OpenXrExtensionEnumeration* const extension_enumeration)
+-    : extension_enumeration_(extension_enumeration) {
++    : extension_enumeration_(extension_enumeration),
++      display_refresh_rate_methods_(
++          LoadDisplayRefreshRateMethods(instance, extension_enumeration)) {
+   // Failure to query a method results in a nullptr
+ 
+   // General methods
+diff --git a/device/vr/openxr/openxr_extension_helper.h b/device/vr/openxr/openxr_extension_helper.h
+index 38ec9ae..8c0d7d2 100644
+--- a/device/vr/openxr/openxr_extension_helper.h
++++ b/device/vr/openxr/openxr_extension_helper.h
+@@ -135,6 +135,22 @@ class OpenXrExtensionEnumeration {
+   std::vector<XrExtensionProperties> extension_properties_;
+ };
+ 
++// chromium-frame: XR_FB_display_refresh_rate, read-only use (the rate list
++// and the current rate are logged). Kept out of OpenXrExtensionMethods so the
++// pointers are filled through locals rather than written into a const member.
++// Both null unless this is Linux (the only platform where OpenXrPlatformHelper
++// enables the extension) and the runtime offers the extension; then both are
++// set or neither is.
++struct OpenXrDisplayRefreshRateMethods {
++  PFN_xrEnumerateDisplayRefreshRatesFB xrEnumerateDisplayRefreshRatesFB =
++      nullptr;
++  PFN_xrGetDisplayRefreshRateFB xrGetDisplayRefreshRateFB = nullptr;
++
++  bool IsAvailable() const {
++    return xrEnumerateDisplayRefreshRatesFB && xrGetDisplayRefreshRateFB;
++  }
++};
++
+ class DEVICE_VR_EXPORT OpenXrExtensionHelper {
+  public:
+   // Gets the set of extensions required to support WebXR Layers.
+@@ -153,6 +169,11 @@ class DEVICE_VR_EXPORT OpenXrExtensionHelper {
+     return extension_methods_;
+   }
+ 
++  // chromium-frame: see OpenXrDisplayRefreshRateMethods.
++  const OpenXrDisplayRefreshRateMethods& DisplayRefreshRateMethods() const {
++    return display_refresh_rate_methods_;
++  }
++
+   // Returns whether or not we can support a given feature. If a given feature
+   // is determined to be supported solely by the core spec, we will simply
+   // return true for that feature as we assume the entire core spec is
+@@ -210,6 +231,7 @@ class DEVICE_VR_EXPORT OpenXrExtensionHelper {
+ 
+   const OpenXrExtensionMethods extension_methods_;
+   const raw_ptr<const OpenXrExtensionEnumeration> extension_enumeration_;
++  const OpenXrDisplayRefreshRateMethods display_refresh_rate_methods_;
+ };
+ 
+ }  // namespace device
+diff --git a/device/vr/openxr/openxr_platform_helper.cc b/device/vr/openxr/openxr_platform_helper.cc
+index 11fe768..95b8c6f 100644
+--- a/device/vr/openxr/openxr_platform_helper.cc
++++ b/device/vr/openxr/openxr_platform_helper.cc
+@@ -196,6 +196,11 @@ XrResult OpenXrPlatformHelper::CreateInstance(XrInstance* instance,
+   }
+ 
+   EnableExtensionIfSupported(XR_EXT_FUTURE_EXTENSION_NAME);
++#if BUILDFLAG(IS_LINUX)
++  // chromium-frame: lists the display refresh rates and, with
++  // --webxr-display-refresh-rate, requests one (OpenXrApiWrapper).
++  EnableExtensionIfSupported(XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME);
++#endif
+   EnableExtensionIfSupported(OpenXrVisibilityMaskHandler::GetExtension());
+ 
+   for (const auto& extension : handled_extensions) {

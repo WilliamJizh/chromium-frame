@@ -1,0 +1,37 @@
+chromium-frame 0006: iris: VP9 in software
+
+What: GetSupportedV4L2DecoderConfigs() does not offer VP9
+(V4L2_PIX_FMT_VP9) from a driver named "iris", so VP9 goes to libvpx.
+H.264, HEVC and AV1 stay on hardware.
+Why: on Qualcomm iris (Steam Frame), closing a VP9 session mid-decode (a new
+video, an ad ending) crashes the video firmware ("system error 0x5000003"),
+taking every decoder session down, once followed by kernel page-table
+corruption. 4K60 VP9 keeps up in software on the Frame.
+Origin: yellkell/frameplayer docs/webxr/patches/0018 (Chromium XR 157), VP9
+part unchanged. The other half of that patch (seeks keep the decoder
+session) is now part of 0010 (V4L2 stateful decoder state machine).
+Ported to 159.0.8154.58.
+
+diff --git a/media/gpu/v4l2/v4l2_utils.cc b/media/gpu/v4l2/v4l2_utils.cc
+index e9c3a85..0aed2c3 100644
+--- a/media/gpu/v4l2/v4l2_utils.cc
++++ b/media/gpu/v4l2/v4l2_utils.cc
+@@ -610,8 +610,18 @@ std::optional<SupportedVideoDecoderConfigs> GetSupportedV4L2DecoderConfigs() {
+     std::vector<uint32_t> v4l2_codecs = EnumerateSupportedPixFmts(
+         base::BindRepeating(&HandledIoctl, device_fd.get()),
+         V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE);
++    const bool is_iris =
++        GetDriverName(base::BindRepeating(&HandledIoctl, device_fd.get()))
++            .contains("iris");
+ 
+     for (const uint32_t v4l2_codec : v4l2_codecs) {
++      // Qualcomm iris (Steam Frame): closing a VP9 session mid-decode (a new
++      // video, an ad ending) crashes the video firmware, and the crash
++      // corrupts kernel memory. VP9 is left to the software decoder, which
++      // keeps up with 4K60 on the Frame.
++      if (is_iris && v4l2_codec == V4L2_PIX_FMT_VP9) {
++        continue;
++      }
+       const std::vector<VideoCodecProfile> media_codec_profiles =
+           EnumerateSupportedProfilesForV4L2Codec(
+               base::BindRepeating(&HandledIoctl, device_fd.get()), v4l2_codec);

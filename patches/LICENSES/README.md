@@ -1,0 +1,15 @@
+# Upstream notices for patches derived from other projects
+
+These notices travel with the patch series. Everything else in the series is
+chromium-frame's own work on Chromium (BSD-style licence, Chromium's LICENSE),
+and each new Chromium source file a patch creates carries Chromium's header.
+
+| Patch | Derived from | Notice |
+|---|---|---|
+| `0035-xr-openxr-steam-frame-controller-profile.patch` | IWFDK `platform/chromium/patches/0004-vr-expose-Steam-Frame-controllers-to-WebXR.patch`, https://github.com/yellkell/iwfdk commit 0a2bf537d5e9f220a76a0b900c549342fe2fcc6e | [IWFDK-LICENSE.txt](IWFDK-LICENSE.txt) (MIT, Copyright (c) Meta Platforms, Inc. and affiliates). The new file `device/vr/openxr/openxr_interaction_profiles_unittest.cc` keeps the Chromium BSD header it has in IWFDK. |
+| `0036-xr-openxr-quest-compatible-steam-frame-gamepad.patch` | FramePlayer `docs/webxr/patches/0006-vr-Quest-compatible-Steam-Frame-gamepad.patch`, https://github.com/yellkell/frameplayer commit 973ad060fb8d03a6c85a64b4221b72ba4a18b128 (the same patch is IWFDK's 0006) | [FramePlayer-LICENSE-MIT.txt](FramePlayer-LICENSE-MIT.txt) (FramePlayer is MIT or Apache-2.0 at the user's option; used here under MIT) and [IWFDK-LICENSE.txt](IWFDK-LICENSE.txt) |
+| `0037-xr-openxr-keep-controllers-through-steam-menu.patch` | FramePlayer `docs/webxr/patches/0017-xr-keep-WebXR-controllers-steady-through-the-Steam-menu.patch`, same commit | [FramePlayer-LICENSE-MIT.txt](FramePlayer-LICENSE-MIT.txt) (MIT option) |
+| `0001-v4l2-stateful-coded-size-and-input-buffers.patch`, `0003-v4l2-stateful-hevc.patch`, `0004-webgl-linux-multiplanar-video-via-rgba.patch` | FramePlayer `docs/webxr/patches/0014-media-V4L2-hardware-video-decode-for-WebXR-on-the-Steam-Frame.patch` (one hunk each), same commit | [FramePlayer-LICENSE-MIT.txt](FramePlayer-LICENSE-MIT.txt) (MIT option) |
+| `0006-v4l2-iris-vp9-software.patch` (and the keep-session idea in `0010`) | FramePlayer `docs/webxr/patches/0018-media-iris-VP9-in-software-and-seeks-that-keep-the-decoder.patch`, same commit | [FramePlayer-LICENSE-MIT.txt](FramePlayer-LICENSE-MIT.txt) (MIT option) |
+| `0022`-`0025` (framebuffer size, antialiasing, 2x MSAA, no CPU wait per frame) | FramePlayer `docs/webxr/patches/0009`, `0010`, `0013`, `0011`, same commit | [FramePlayer-LICENSE-MIT.txt](FramePlayer-LICENSE-MIT.txt) (MIT option) |
+| `0002-v4l2-stateful-skip-empty-capture.patch`, `0007-v4l2-av1-stateful-linux-build.patch` | mmis1000/chromium-webxr-steam-frame `patches/0004-v4l2-stateful-skip-empty-capture.patch` and `patches/0003-v4l2-stateful-av1-build.patch`, https://github.com/mmis1000/chromium-webxr-steam-frame commit fc4fc8b5989924511a1546a774e1ce444a0cb852 (fork of saphid/chromium-webxr-steam-frame) | That project states that its patches are under Chromium's licence (BSD-3-Clause, The Chromium Authors) and its scripts under [chromium-webxr-steam-frame-LICENSE-BSD-3-Clause.txt](chromium-webxr-steam-frame-LICENSE-BSD-3-Clause.txt) (Copyright (c) 2026, saphid). `args.gn` follows its `build/build.sh` and FramePlayer's `tools/webxr/build-frame-chromium.sh`. |

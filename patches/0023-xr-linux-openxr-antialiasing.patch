@@ -1,0 +1,41 @@
+chromium-frame 0023: WebXR on Linux OpenXR: antialiasing for pages
+
+What: OpenXrViewConfiguration::CanEnableAntiAliasing() returns true on
+Linux, so XRWebGLLayer {antialias:true} (the default) is honoured.
+Why: the OpenXR device offers antialiasing only when the runtime's
+maxSwapchainSampleCount is above 1, and SteamVR reports 1; 159 still has
+that check (device/vr/openxr/openxr_view_configuration.cc:307-317). That
+limit is about rendering into the swapchain itself, which Linux never does:
+pages draw into a SharedImage that XRWebGLDrawingBuffer resolves (explicit
+blit, the launcher disables GL_EXT_multisampled_render_to_texture) before
+the Vulkan binding copies it into the swapchain. Pages tuned on Quest
+(MSAA by default) were jagged. With {alpha:false} the resolve needs 0020.
+Origin: yellkell/frameplayer docs/webxr/patches/0010 ("xr: antialiasing
+for Linux OpenXR pages"); applies to 159 unchanged, hunk regenerated.
+
+diff --git a/device/vr/openxr/openxr_view_configuration.cc b/device/vr/openxr/openxr_view_configuration.cc
+index d88ba56..9c0c4c1 100644
+--- a/device/vr/openxr/openxr_view_configuration.cc
++++ b/device/vr/openxr/openxr_view_configuration.cc
+@@ -305,6 +305,13 @@ void OpenXrViewConfiguration::SetViews(std::vector<XrView> views) {
+ }
+ 
+ bool OpenXrViewConfiguration::CanEnableAntiAliasing() const {
++#if BUILDFLAG(IS_LINUX)
++  // Linux pages always draw into a SharedImage that Blink resolves itself
++  // (XRWebGLDrawingBuffer) before the Vulkan binding copies it into the
++  // swapchain, so the runtime's swapchain sample count doesn't limit it.
++  // SteamVR reports 1, which left every page without antialiasing.
++  return true;
++#else
+   // From the OpenXR Spec:
+   // maxSwapchainSampleCount is the maximum number of sub-data element samples
+   // supported for swapchain images that will be rendered into for this view.
+@@ -314,6 +321,7 @@ bool OpenXrViewConfiguration::CanEnableAntiAliasing() const {
+   return std::ranges::all_of(properties_, [](const OpenXrViewProperties& view) {
+     return view.MaxSwapchainSampleCount() > 1;
+   });
++#endif
+ }
+ 
+ }  // namespace device

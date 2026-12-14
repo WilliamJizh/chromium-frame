@@ -1,0 +1,724 @@
+chromium-frame 0040: V4L2 stateful decoder: iris re-Initialize() opens a new session after the drain
+
+What:
+- Re-Initialize() of an initialised decoder on iris (DecoderStream does it
+  at every config change, e.g. an MSE rendition switch) closes the session
+  and opens a new one instead of VIDIOC_STREAMOFF of both queues on the
+  same session. Other drivers keep the upstream stream-off path.
+- The session is not closed while iris still decodes bitstream of the old
+  stream (|undrained_input_|: queued since the session opened or its last
+  drain ended; a kept-session Reset() of 0010 does not clear it). A drain
+  still running (a seek interrupted DecoderStream's flush) is waited for;
+  bitstream a Reset() left without a drain (a seek pending when the demuxer
+  returns the config change makes DecoderStream skip its flush) is drained
+  first through an internal end of stream. A resolution change of the old
+  stream on the way is serviced as usual. The re-Initialize() runs once
+  STOP, LAST, the return of every OUTPUT buffer and START are done
+  (MaybeCompleteDrain()); if that can't be confirmed (an error, a refused
+  STOP, no LAST) it runs after 1 s. From the re-Initialize() on, pictures of
+  the old stream are dropped (its picture tokens are discarded, as after a
+  kept Reset()); its LAST buffer still ends the drain.
+- The old session is closed by RetireIrisSession(): the teardown Reset()
+  does for other drivers (moved into TearDownSession(), unchanged), except
+  that the device fd and the eventfd are closed on the old poll thread
+  after a poll() still using them has returned, and the new session (with
+  its own eventfd) is opened back on the decoder sequence after that.
+  Until that reply (|retiring_session_|), Reset() does not reopen and
+  Decode() fails (kFailed) instead of opening a device for the old config.
+  If the post to the poll thread, or (no poll thread yet) the post of the
+  reply, is rejected (shutdown), the pending Initialize() fails
+  (kFailedToCreateDecoder); a rejected close task leaves the descriptors
+  open (RetiredSessionFds: closed only by the task itself).
+- A resolution change |client_| was asked to apply for a session that is
+  then closed (only possible after the 1 s fallback) is stale: its
+  ApplyResolutionChange() is ignored and the new session's change is
+  announced after it (or after a Reset()), since VideoDecoderPipeline holds
+  one request at a time. VideoDecoderPipeline::
+  CallApplyResolutionChangeIfNeeded() also checks |decoder_|, which a
+  failed re-Initialize() destroys.
+- Initialize() calls are serialized by the caller (DCHECKed); in release
+  builds an Initialize() arriving while one is pending fails (kFailed) and
+  the pending one keeps its callback. The deferred one is run exactly once
+  (drain done, timeout, or after the old session closed) through an id that
+  makes its other posted runs no-ops.
+- Not handled: if a VideoDecoderPipeline is destroyed
+  directly while an iris re-Initialize() waits, the Initialize() callback is
+  not run (the pipeline invalidates its weak pointers before destroying the
+  decoder). On Linux the client is MojoVideoDecoderService, which answers its
+  own pending Initialize() with kInterrupted when destroyed.
+- Not handled (not reachable here): VideoDecoderPipeline
+  with an ImageProcessor. (a) A re-Initialize() without a flush while an old
+  picture is still being converted delivers it through the new output
+  callback. (b) After the 1 s fallback, the new session's first format
+  waits for an old conversion that waits for a free output buffer the
+  client holds. On this device the pipeline never creates one: the iris
+  CAPTURE candidates are only NV12 (8-bit) or P010 (10-bit), and V4L2
+  decoding on Linux runs only with Skia on Vulkan (GL needs
+  AcceleratedVideoDecodeLinuxGL, which tools/chromium-frame.sh does not
+  set), where both are renderable (GetPreferredRenderableFourccs()), so
+  PickDecoderOutputFormat() returns the candidate directly (no frame pool,
+  no ImageProcessor). 2D, WebGL and WebXR consumers share that GPU-process
+  path. Logged with video_decoder_pipeline VLOG(2) on: 901 iris sessions
+  (900 NV12 up to 8192x4096, 1 P010 at 5760x2880), none with "Initializing
+  ImageProcessor"; 4 more P010 sessions in WebXR runs offered only P010.
+- iris only: an end of stream whose V4L2_DEC_CMD_STOP is refused with
+  EBUSY stays at the head of the queue; the STOP is sent again at most
+  every 20 ms (the ioctl itself is gated, not only the retry timer), and a
+  deadline armed at the first EBUSY (cancelled when a STOP is accepted, on
+  Reset(), on an error and on teardown) fails it after 1 s ("Failed to
+  start a drain (V4L2_DEC_CMD_STOP): EBUSY"). SendDecoderCommand() logs that
+  EBUSY at VLOG(1). Other drivers keep the upstream SendStopCommand() path
+  and logging.
+Why: measured on the Steam Frame (Linux 7.2 iris, tools/test-decoder):
+after a drain (STOP, LAST, START), VIDIOC_STREAMOFF of both queues, freeing
+both queues and setting OUTPUT up again on the same session, the next
+stream's source change arrives and CAPTURE is set up, but iris decodes no
+picture (drain_probe.py scenario `reinit`, H.264 and HEVC); in Chromium its
+first STOP is then refused with EBUSY (H.264: DecoderStatus 103/108,
+PIPELINE_ERROR_DECODE) or playback stalls (HEVC). Closing the session and
+opening a new one decodes the next stream (scenario `close`). Every MSE
+rendition change hit this (row mse_switch_play, no seek involved). 0010
+keeps the session on a seek because closing it while it decodes crashed
+the video firmware, hence the drain before the close.
+Origin: new for chromium-frame, on top of 0010.
+
+diff --git a/media/gpu/chromeos/video_decoder_pipeline.cc b/media/gpu/chromeos/video_decoder_pipeline.cc
+index 97a1c44..d46f45f 100644
+--- a/media/gpu/chromeos/video_decoder_pipeline.cc
++++ b/media/gpu/chromeos/video_decoder_pipeline.cc
+@@ -1118,7 +1118,9 @@ void VideoDecoderPipeline::CallApplyResolutionChangeIfNeeded() {
+   DCHECK_CALLED_ON_VALID_SEQUENCE(decoder_sequence_checker_);
+   DVLOGF(4);
+ 
+-  if (need_apply_new_resolution && !HasPendingFrames()) {
++  // chromium-frame (patch 0040): |decoder_| is gone if its re-Initialize()
++  // failed (OnInitializeDone()) while a resolution change was pending.
++  if (need_apply_new_resolution && !HasPendingFrames() && decoder_) {
+     need_apply_new_resolution = false;
+     decoder_->ApplyResolutionChange();
+   }
+diff --git a/media/gpu/v4l2/v4l2_stateful_video_decoder.cc b/media/gpu/v4l2/v4l2_stateful_video_decoder.cc
+index 4c338d7..609138f 100644
+--- a/media/gpu/v4l2/v4l2_stateful_video_decoder.cc
++++ b/media/gpu/v4l2/v4l2_stateful_video_decoder.cc
+@@ -13,6 +13,8 @@
+ #include <sys/ioctl.h>
+ 
+ #include <limits>
++#include <tuple>
++#include <utility>
+ 
+ #include "base/compiler_specific.h"
+ #include "base/containers/heap_array.h"
+@@ -66,6 +68,15 @@ constexpr base::TimeDelta kSourceChangeLastTimeout = base::Seconds(2);
+ constexpr base::TimeDelta kMinIdlePollDelay = base::Milliseconds(10);
+ constexpr base::TimeDelta kMaxIdlePollDelay = base::Seconds(1);
+ 
++// chromium-frame (patch 0040): how long a re-Initialize() on iris waits for
++// the drain of the old stream before it closes the session anyway, how long
++// after its first EBUSY a refused V4L2_DEC_CMD_STOP fails the end of stream,
++// and how far apart its attempts are (see V4L2StatefulVideoDecoder::
++// Initialize() and TryAndEnqueueOUTPUTQueueBuffers()).
++constexpr base::TimeDelta kDeferredInitializeTimeout = base::Seconds(1);
++constexpr base::TimeDelta kRefusedStopTimeout = base::Seconds(1);
++constexpr base::TimeDelta kRefusedStopRetryDelay = base::Milliseconds(20);
++
+ int HandledIoctl(int fd, int request, void* arg) {
+   return HANDLE_EINTR(ioctl(fd, request, arg));
+ }
+@@ -79,6 +90,23 @@ void* Mmap(int fd,
+   return mmap(addr, len, prot, flags, fd, offset);
+ }
+ 
++// chromium-frame (patch 0040): the device fd and eventfd of a retired iris
++// session. Close() closes them on the session's poll thread, after its last
++// poll() has returned. If that task never runs (its post was rejected or it
++// was dropped at shutdown), they stay open: the poll() may still use them.
++struct RetiredSessionFds {
++  base::ScopedFD device_fd;
++  base::ScopedFD wake_event;
++  void Close() {
++    device_fd.reset();
++    wake_event.reset();
++  }
++  ~RetiredSessionFds() {
++    std::ignore = device_fd.release();
++    std::ignore = wake_event.release();
++  }
++};
++
+ // This method blocks waiting for |device_events| on |device_fd| or for
+ // |wake_event| and then reports what it saw through |on_ready| (the device's
+ // revents, and whether |wake_event| ended the wait). It does not touch the
+@@ -267,6 +295,16 @@ void V4L2StatefulVideoDecoder::Initialize(const VideoDecoderConfig& config,
+   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+   DCHECK(config.IsValidConfig());
+   DVLOGF(1) << config.AsHumanReadableString();
++  // Initialize() calls are serialized: |client_| (VideoDecoderPipeline for
++  // DecoderStream) waits for one's |init_cb| before the next. A deferred one
++  // (patch 0040) is moved out before it runs. Should another arrive anyway,
++  // it fails and the pending one keeps its callback.
++  DCHECK(!deferred_initialize_);
++  if (deferred_initialize_) {
++    std::move(init_cb).Run(DecoderStatus::Codes::kFailed);
++    return;
++  }
++  const bool reinitialize_now = std::exchange(reinitialize_now_, false);
+ 
+   if (config.is_encrypted() || !!cdm_context) {
+     std::move(init_cb).Run(DecoderStatus::Codes::kUnsupportedEncryptionMode);
+@@ -337,6 +375,59 @@ void V4L2StatefulVideoDecoder::Initialize(const VideoDecoderConfig& config,
+   }
+ 
+   if (IsInitialized()) {
++    // chromium-frame (patch 0040): on iris a session doesn't decode a second
++    // stream after VIDIOC_STREAMOFF of both queues (below): the new stream's
++    // source change comes and CAPTURE is set up, but no picture follows and
++    // its first V4L2_DEC_CMD_STOP is refused with EBUSY (measured on the
++    // Steam Frame, tools/test-decoder/drain_probe.py: a new session decodes
++    // it). So iris closes the session and opens a new one here, but not
++    // while the driver still decodes bitstream of the old stream (what
++    // Reset() keeps the session for): a drain still running (the flush a
++    // Reset() interrupted) is waited for, and bitstream a Reset() left
++    // without one (a seek pending at a config change makes DecoderStream
++    // skip its flush) is drained first, through an end of stream nobody
++    // waits for. A resolution change of the old stream on the way is
++    // serviced as usual. MaybeCompleteDrain() then re-initializes once STOP,
++    // LAST, the return of every OUTPUT buffer and START are done. If that
++    // can't be confirmed (an error, a STOP refused for kRefusedStopTimeout,
++    // no LAST), the session is closed after kDeferredInitializeTimeout.
++    if (is_iris_) {
++      deferred_initialize_ =
++          DeferredInitialize{config, std::move(init_cb), output_cb};
++      if (!reinitialize_now && (drain_in_progress_ || undrained_input_)) {
++        LOG(WARNING) << "Re-Initialize() waits for the old stream's drain";
++        // The old stream's pictures are not delivered any more (they belong
++        // to the stream being replaced): dropped by token as after a kept
++        // Reset(). Its LAST buffer still ends the drain.
++        pts_by_token_.clear();
++        StartNewTokenSegment();
++        encoding_timestamps_.clear();
++        base::SequencedTaskRunner::GetCurrentDefault()->PostDelayedTask(
++            FROM_HERE,
++            base::BindOnce(
++                &V4L2StatefulVideoDecoder::OnDeferredInitializeTimeout,
++                weak_ptr_factory_for_reinitialize_.GetWeakPtr(),
++                ++deferred_initialize_id_),
++            kDeferredInitializeTimeout);
++        if (!error_status_ && !drain_in_progress_) {
++          decoder_buffer_and_callbacks_.emplace(
++              DecoderBuffer::CreateEOSBuffer(), base::DoNothing());
++          input_since_last_drain_ = true;
++          if (!TryAndEnqueueOUTPUTQueueBuffers()) {
++            return;  // In the error state; the timeout re-initializes.
++          }
++        }
++        RearmCAPTUREQueueMonitoring();
++        return;
++      }
++      VLOGF(1) << "Re-Initialize(): new iris session";
++      if (flush_cb_) {
++        std::move(flush_cb_).Run(DecoderStatus::Codes::kAborted);
++      }
++      RetireIrisSession();
++      return;
++    }
++
+     // Almost always we'll be here when the MSE feeding the HTML <video> changes
+     // tracks; this is implemented via a flush (a Decode() call with an
+     // end_of_stream() DecoderBuffer) and then this very Initialize() call.
+@@ -469,6 +560,12 @@ void V4L2StatefulVideoDecoder::Decode(scoped_refptr<DecoderBuffer> buffer,
+                                       DecodeCB decode_cb) {
+   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+   VLOGF(3) << buffer->AsHumanReadableString(/*verbose=*/false);
++  if (retiring_session_) {
++    // A Decode() before the re-Initialize() has completed (patch 0040; not a
++    // valid caller sequence): no device is opened for the old config.
++    std::move(decode_cb).Run(DecoderStatus::Codes::kFailed);
++    return;
++  }
+   if (!IsInitialized()) {
+     DecoderStatus init_result;
+     Initialize(
+@@ -563,6 +660,11 @@ void V4L2StatefulVideoDecoder::Reset(base::OnceClosure closure) {
+     base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+         FROM_HERE, std::move(closure));
+   };
++  // VideoDecoderPipeline::ResetTask() drops a requested resolution change
++  // (patch 0040, see |resolution_change_requested_|).
++  resolution_change_requested_ = false;
++  const bool held_resolution_change =
++      std::exchange(stale_resolution_change_, false);
+ 
+   if (is_iris_ && IsInitialized() && !error_status_) {
+     // Qualcomm iris (Steam Frame): keep the session, both queues streaming and
+@@ -590,6 +692,9 @@ void V4L2StatefulVideoDecoder::Reset(base::OnceClosure closure) {
+     StartNewTokenSegment();
+     encoding_timestamps_.clear();
+     input_since_last_drain_ = false;
++    // |undrained_input_| stays: that bitstream still decodes (see
++    // Initialize()).
++    CancelRefusedStop();
+     if (source_change_pending_ && source_change_notified_) {
+       // |client_| was told about a resolution change and may have deferred it
+       // until its frames came back; VideoDecoderPipeline::ResetTask() has
+@@ -604,10 +709,32 @@ void V4L2StatefulVideoDecoder::Reset(base::OnceClosure closure) {
+           base::BindOnce(
+               &V4L2StatefulVideoDecoder::RequestPendingResolutionChange,
+               weak_ptr_factory_for_events_.GetWeakPtr()));
++    } else if (held_resolution_change && source_change_pending_) {
++      // A change held back behind a retired session's request (patch 0040):
++      // announce it once the Reset() has completed.
++      std::move(scoped_trampoline_reset).Invoke();
++      base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++          FROM_HERE,
++          base::BindOnce(&V4L2StatefulVideoDecoder::NotifySourceChangeIfReady,
++                         weak_ptr_factory_for_events_.GetWeakPtr()));
+     }
+     return;
+   }
+ 
++  TearDownSession();
++
++  if (flush_cb_) {
++    std::move(flush_cb_).Run(DecoderStatus::Codes::kAborted);
++  }
++  if (deferred_initialize_ && !retiring_session_) {
++    // Not expected during an Initialize(); it now starts a new session.
++    // While the old session is retiring, only OnSessionRetired() does.
++    PostDeferredInitialize();
++  }
++}
++
++void V4L2StatefulVideoDecoder::TearDownSession() {
++  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+   // Invalidate pointers from and cancel all hypothetical in-flight requests
+   // to the WaitOnceForEvents() routine.
+   weak_ptr_factory_for_events_.InvalidateWeakPtrs();
+@@ -644,10 +771,6 @@ void V4L2StatefulVideoDecoder::Reset(base::OnceClosure closure) {
+   max_token_us_ = 0;
+   token_floor_us_ = 0;
+   error_status_.reset();
+-
+-  if (flush_cb_) {
+-    std::move(flush_cb_).Run(DecoderStatus::Codes::kAborted);
+-  }
+ }
+ 
+ bool V4L2StatefulVideoDecoder::NeedsBitstreamConversion() const {
+@@ -678,6 +801,15 @@ bool V4L2StatefulVideoDecoder::IsPlatformDecoder() const {
+ void V4L2StatefulVideoDecoder::ApplyResolutionChange() {
+   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+   DVLOGF(2);
++  resolution_change_requested_ = false;
++  if (std::exchange(stale_resolution_change_, false)) {
++    // The request of a session RetireIrisSession() closed (patch 0040):
++    // ignored; the new session's change, if any, can be announced now.
++    if (IsInitialized() && !error_status_) {
++      NotifySourceChangeIfReady();
++    }
++    return;
++  }
+   // It's possible that we have been Reset() or re-Initialize()d in the
+   // interval between telling |client_| and arriving here. Check if that's the
+   // case.
+@@ -728,7 +860,8 @@ void V4L2StatefulVideoDecoder::ApplyResolutionChange() {
+ 
+ void V4L2StatefulVideoDecoder::NotifySourceChangeIfReady() {
+   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+-  if (!source_change_pending_ || source_change_notified_) {
++  if (!source_change_pending_ || source_change_notified_ ||
++      stale_resolution_change_) {
+     return;
+   }
+   // With CAPTURE streaming, the pictures decoded before the change come
+@@ -750,6 +883,7 @@ void V4L2StatefulVideoDecoder::NotifyClientOfSourceChange() {
+   // |client_| needs to be told of the resolution change (to wait for frames
+   // in flight etc). Once that's done it calls ApplyResolutionChange().
+   if (source_change_pending_ && source_change_notified_ && client_) {
++    resolution_change_requested_ = true;
+     client_->PrepareChangeResolution();
+   }
+ }
+@@ -772,6 +906,7 @@ void V4L2StatefulVideoDecoder::RequestPendingResolutionChange() {
+   if (source_change_pending_ && source_change_notified_ && IsInitialized() &&
+       !error_status_ && client_) {
+     VLOGF(2) << "Asking again for the resolution change a Reset() dropped";
++    resolution_change_requested_ = true;
+     client_->PrepareChangeResolution();
+   }
+ }
+@@ -782,13 +917,140 @@ bool V4L2StatefulVideoDecoder::SendDecoderCommand(uint32_t command,
+   struct v4l2_decoder_cmd cmd = {.cmd = command};
+   if (HandledIoctl(device_fd_.get(), VIDIOC_DECODER_CMD, &cmd) != kIoctlOk) {
+     *error = errno;
+-    PLOG(ERROR) << "VIDIOC_DECODER_CMD " << command << " failed";
++    // On iris EBUSY is handled by the caller (patch 0040).
++    if (is_iris_ && *error == EBUSY) {
++      VLOGF(1) << "VIDIOC_DECODER_CMD " << command << ": EBUSY";
++    } else {
++      PLOG(ERROR) << "VIDIOC_DECODER_CMD " << command << " failed";
++    }
+     return false;
+   }
+   *error = 0;
+   return true;
+ }
+ 
++void V4L2StatefulVideoDecoder::PostDeferredInitialize() {
++  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
++  // Posted: callers are inside a device dispatch or SetErrorState().
++  base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++      FROM_HERE,
++      base::BindOnce(&V4L2StatefulVideoDecoder::RunDeferredInitialize,
++                     weak_ptr_factory_for_reinitialize_.GetWeakPtr(),
++                     deferred_initialize_id_));
++}
++
++void V4L2StatefulVideoDecoder::RunDeferredInitialize(
++    uint64_t deferred_initialize_id) {
++  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
++  if (deferred_initialize_id != deferred_initialize_id_ ||
++      !deferred_initialize_) {
++    return;
++  }
++  DeferredInitialize deferred = std::move(*deferred_initialize_);
++  deferred_initialize_.reset();
++  ++deferred_initialize_id_;  // Its other posted runs do nothing.
++  reinitialize_now_ = true;
++  Initialize(deferred.config, /*low_delay=*/false, /*cdm_context=*/nullptr,
++             std::move(deferred.init_cb), deferred.output_cb,
++             /*waiting_cb=*/base::DoNothing());
++}
++
++void V4L2StatefulVideoDecoder::OnDeferredInitializeTimeout(
++    uint64_t deferred_initialize_id) {
++  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
++  if (deferred_initialize_id != deferred_initialize_id_ ||
++      !deferred_initialize_) {
++    return;
++  }
++  LOG(WARNING) << "The old stream's drain did not end in "
++               << kDeferredInitializeTimeout << "; re-initializing anyway";
++  RunDeferredInitialize(deferred_initialize_id);
++}
++
++void V4L2StatefulVideoDecoder::RetireIrisSession() {
++  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
++  DCHECK(deferred_initialize_);
++  // The old session's poll() (WaitOnceForEvents()) may still be blocked on
++  // its device fd and eventfd, or about to read the eventfd: both stay open
++  // until it has returned (closed after it on its own thread, see
++  // RetiredSessionFds), and the new session, with its own eventfd, is opened
++  // by the reply on this sequence. The old session is closed before the new
++  // one is opened.
++  scoped_refptr<base::SingleThreadTaskRunner> old_event_task_runner =
++      event_task_runner_;
++  auto retired = std::make_unique<RetiredSessionFds>();
++  retired->device_fd = std::move(device_fd_);
++  // Wakes that poll(); the queues are released through the old device fd.
++  TearDownSession();
++  retired->wake_event = std::move(wake_event_);
++  // A resolution change |client_| still has to apply belongs to this session.
++  stale_resolution_change_ = resolution_change_requested_;
++  retiring_session_ = true;
++  auto close_fds = base::BindOnce(
++      [](std::unique_ptr<RetiredSessionFds> fds) { fds->Close(); },
++      std::move(retired));
++  auto retired_reply =
++      base::BindOnce(&V4L2StatefulVideoDecoder::OnSessionRetired,
++                     weak_ptr_factory_for_reinitialize_.GetWeakPtr(),
++                     ++deferred_initialize_id_);
++  bool posted;
++  if (old_event_task_runner) {
++    posted = old_event_task_runner->PostTaskAndReply(
++        FROM_HERE, std::move(close_fds), std::move(retired_reply));
++  } else {
++    std::move(close_fds).Run();  // Never polled.
++    posted = base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++        FROM_HERE, std::move(retired_reply));
++  }
++  if (posted) {
++    return;
++  }
++  // Rejected (shutdown): no new session is opened. A rejected close task
++  // leaves the descriptors open (see RetiredSessionFds).
++  retiring_session_ = false;
++  DeferredInitialize deferred = std::move(*deferred_initialize_);
++  deferred_initialize_.reset();
++  ++deferred_initialize_id_;
++  std::move(deferred.init_cb).Run(DecoderStatus::Codes::kFailedToCreateDecoder);
++}
++
++void V4L2StatefulVideoDecoder::OnSessionRetired(
++    uint64_t deferred_initialize_id) {
++  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
++  retiring_session_ = false;
++  RunDeferredInitialize(deferred_initialize_id);
++}
++
++void V4L2StatefulVideoDecoder::RetryRefusedStop() {
++  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
++  stop_retry_posted_ = false;
++  if (!IsInitialized() || error_status_ || stop_next_attempt_.is_null()) {
++    return;
++  }
++  if (!ServiceQueues()) {
++    return;
++  }
++  RearmCAPTUREQueueMonitoring();
++}
++
++void V4L2StatefulVideoDecoder::OnRefusedStopDeadline(
++    uint64_t refused_stop_id) {
++  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
++  if (refused_stop_id != refused_stop_id_ || stop_next_attempt_.is_null() ||
++      error_status_) {
++    return;
++  }
++  // Completes the end of stream with the error.
++  SetErrorState(DecoderStatus::Codes::kPlatformDecodeFailure,
++                "Failed to start a drain (V4L2_DEC_CMD_STOP): EBUSY");
++}
++
++void V4L2StatefulVideoDecoder::CancelRefusedStop() {
++  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
++  stop_next_attempt_ = base::TimeTicks();
++  ++refused_stop_id_;
++}
++
+ size_t V4L2StatefulVideoDecoder::GetMaxOutputFramePoolSize() const {
+   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+   // VIDEO_MAX_FRAME is used as a size in V4L2 decoder drivers like Qualcomm
+@@ -810,7 +1072,8 @@ V4L2StatefulVideoDecoder::V4L2StatefulVideoDecoder(
+                         std::move(task_runner),
+                         std::move(client)),
+       weak_ptr_factory_for_events_(this),
+-      weak_ptr_factory_for_CAPTURE_availability_(this) {
++      weak_ptr_factory_for_CAPTURE_availability_(this),
++      weak_ptr_factory_for_reinitialize_(this) {
+   DCHECK(decoder_task_runner_->RunsTasksInCurrentSequence());
+   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+   DVLOGF(1);
+@@ -1414,6 +1677,7 @@ bool V4L2StatefulVideoDecoder::MaybeCompleteDrain() {
+   }
+   drain_last_seen_ = false;
+   drain_in_progress_ = false;
++  undrained_input_ = false;
+   work_queued_since_poll_armed_ = true;
+   // Every picture of the bitstream queued before the STOP has been dequeued
+   // (nothing was queued after it).
+@@ -1421,6 +1685,10 @@ bool V4L2StatefulVideoDecoder::MaybeCompleteDrain() {
+   if (flush_cb_) {
+     std::move(flush_cb_).Run(DecoderStatus::Codes::kOk);
+   }
++  if (deferred_initialize_) {
++    // The drain a re-Initialize() waited for has ended (patch 0040).
++    PostDeferredInitialize();
++  }
+   return !error_status_;
+ }
+ 
+@@ -1726,14 +1994,66 @@ bool V4L2StatefulVideoDecoder::TryAndEnqueueOUTPUTQueueBuffers() {
+           source_change_pending_) {
+         break;
+       }
+-      // The callback has one owner from here on: |flush_cb_|, which
+-      // MaybeCompleteDrain() or SetErrorState() completes.
+-      flush_cb_ = std::move(decoder_buffer_and_callbacks_.front().second);
+-      decoder_buffer_and_callbacks_.pop();
+-      if (!OUTPUT_queue_->SendStopCommand()) {
+-        SetErrorState(DecoderStatus::Codes::kPlatformDecodeFailure,
+-                      "Failed to start a drain (V4L2_DEC_CMD_STOP)");
+-        return false;
++      if (!is_iris_) {
++        // The callback has one owner from here on: |flush_cb_|, which
++        // MaybeCompleteDrain() or SetErrorState() completes.
++        flush_cb_ = std::move(decoder_buffer_and_callbacks_.front().second);
++        decoder_buffer_and_callbacks_.pop();
++        if (!OUTPUT_queue_->SendStopCommand()) {
++          SetErrorState(DecoderStatus::Codes::kPlatformDecodeFailure,
++                        "Failed to start a drain (V4L2_DEC_CMD_STOP)");
++          return false;
++        }
++      } else {
++        // chromium-frame (patch 0040): iris refuses a STOP with EBUSY while
++        // it counts a drain as running (iris_allow_cmd()), or once the
++        // session no longer decodes (see Initialize()). The end of stream
++        // stays at the head of the queue and the STOP is sent again, at most
++        // every kRefusedStopRetryDelay: if a drain ends, its LAST buffer
++        // restarts the decoder (HandleLastBuffer()) and the STOP is taken.
++        // OnRefusedStopDeadline() fails the end of stream (SetErrorState()
++        // completes its callback) kRefusedStopTimeout after the first EBUSY;
++        // any other error fails it at once.
++        const base::TimeTicks now = base::TimeTicks::Now();
++        bool stop_accepted = false;
++        if (stop_next_attempt_.is_null() || now >= stop_next_attempt_) {
++          int error = 0;
++          if (SendDecoderCommand(V4L2_DEC_CMD_STOP, &error)) {
++            stop_accepted = true;
++          } else if (error != EBUSY) {
++            SetErrorState(DecoderStatus::Codes::kPlatformDecodeFailure,
++                          "Failed to start a drain (V4L2_DEC_CMD_STOP)");
++            return false;
++          } else {
++            if (stop_next_attempt_.is_null()) {
++              LOG(WARNING) << "V4L2_DEC_CMD_STOP refused (EBUSY); retrying";
++              base::SequencedTaskRunner::GetCurrentDefault()->PostDelayedTask(
++                  FROM_HERE,
++                  base::BindOnce(
++                      &V4L2StatefulVideoDecoder::OnRefusedStopDeadline,
++                      weak_ptr_factory_for_events_.GetWeakPtr(),
++                      refused_stop_id_),
++                  kRefusedStopTimeout);
++            }
++            stop_next_attempt_ = now + kRefusedStopRetryDelay;
++          }
++        }
++        if (!stop_accepted) {
++          if (!stop_retry_posted_) {
++            stop_retry_posted_ = true;
++            base::SequencedTaskRunner::GetCurrentDefault()->PostDelayedTask(
++                FROM_HERE,
++                base::BindOnce(&V4L2StatefulVideoDecoder::RetryRefusedStop,
++                               weak_ptr_factory_for_events_.GetWeakPtr()),
++                stop_next_attempt_ - now);
++          }
++          break;
++        }
++        CancelRefusedStop();
++        // The callback has one owner from here on: |flush_cb_|, which
++        // MaybeCompleteDrain() or SetErrorState() completes.
++        flush_cb_ = std::move(decoder_buffer_and_callbacks_.front().second);
++        decoder_buffer_and_callbacks_.pop();
+       }
+       drain_in_progress_ = true;
+       input_since_last_drain_ = false;
+@@ -1805,6 +2125,7 @@ bool V4L2StatefulVideoDecoder::TryAndEnqueueOUTPUTQueueBuffers() {
+       return false;
+     }
+     input_since_last_drain_ = true;
++    undrained_input_ = true;
+     work_queued_since_poll_armed_ = true;
+     std::move(media_decode_cb).Run(DecoderStatus::Codes::kOk);
+   }
+@@ -1859,6 +2180,7 @@ void V4L2StatefulVideoDecoder::SetErrorState(DecoderStatus::Codes status,
+   weak_ptr_factory_for_CAPTURE_availability_.InvalidateWeakPtrs();
+   cancelable_task_tracker_.TryCancelAll();
+   armed_poll_events_ = 0;
++  CancelRefusedStop();
+ 
+   // Each pending callback is completed once: the queued DecodeCBs in order
+   // (an end of stream among them included), then the flush.
+@@ -1882,6 +2204,9 @@ void V4L2StatefulVideoDecoder::ResetStreamState() {
+   source_change_notified_ = false;
+   source_change_id_++;
+   input_since_last_drain_ = false;
++  undrained_input_ = false;
++  CancelRefusedStop();
++  stop_retry_posted_ = false;
+   armed_poll_events_ = 0;
+   work_queued_since_poll_armed_ = false;
+   idle_poll_delay_ = kMinIdlePollDelay;
+diff --git a/media/gpu/v4l2/v4l2_stateful_video_decoder.h b/media/gpu/v4l2/v4l2_stateful_video_decoder.h
+index 6be4cd4..778106f 100644
+--- a/media/gpu/v4l2/v4l2_stateful_video_decoder.h
++++ b/media/gpu/v4l2/v4l2_stateful_video_decoder.h
+@@ -161,6 +161,28 @@ class MEDIA_GPU_EXPORT V4L2StatefulVideoDecoder : public VideoDecoderMixin {
+   // is the ioctl's errno (EBUSY tells a drain that is still running).
+   bool SendDecoderCommand(uint32_t command, int* error);
+ 
++  // chromium-frame (patch 0040): a re-Initialize() on iris waits until the
++  // driver has drained the bitstream of the session (see Initialize()).
++  // RunDeferredInitialize() runs it: posted by PostDeferredInitialize() once
++  // the drain has ended, by OnDeferredInitializeTimeout() if that can't be
++  // confirmed, and by RetireIrisSession() once the old session is closed.
++  void PostDeferredInitialize();
++  void RunDeferredInitialize(uint64_t deferred_initialize_id);
++  void OnDeferredInitializeTimeout(uint64_t deferred_initialize_id);
++  // Closes the iris session as TearDownSession() does, but its device fd and
++  // eventfd are closed on its |event_task_runner_|, after a poll() still
++  // using them has returned; OnSessionRetired(), the reply, then runs
++  // |deferred_initialize_|.
++  void RetireIrisSession();
++  void OnSessionRetired(uint64_t deferred_initialize_id);
++  // An end of stream whose V4L2_DEC_CMD_STOP iris refused with EBUSY (see
++  // TryAndEnqueueOUTPUTQueueBuffers()): RetryRefusedStop() tries again,
++  // OnRefusedStopDeadline() fails it kRefusedStopTimeout after the first
++  // refusal, CancelRefusedStop() ends both.
++  void RetryRefusedStop();
++  void OnRefusedStopDeadline(uint64_t refused_stop_id);
++  void CancelRefusedStop();
++
+   // Outputs the decoded picture in |buffer|, a dequeued |CAPTURE_queue_|
+   // buffer with payload, to |output_cb_| with |timestamp|. Returns false if
+   // no frame could be made for it; the decoder is then in the error state.
+@@ -230,6 +252,12 @@ class MEDIA_GPU_EXPORT V4L2StatefulVideoDecoder : public VideoDecoderMixin {
+   // one.
+   void ReleaseDecoderInstanceSlot();
+ 
++  // Closes the session: aborts pending decodes, drops both queues, closes the
++  // device and stops polling it; the next Initialize() opens a new one.
++  // Used by Reset() on drivers other than iris and (patch 0040) by
++  // Initialize() on iris.
++  void TearDownSession();
++
+   // Pages with multiple decoder instances might run out of memory (e.g.
+   // b/170870476) or crash (e.g. crbug.com/1109312). this class method provides
+   // that number to prevent that erroneous behaviour during Initialize().
+@@ -302,6 +330,43 @@ class MEDIA_GPU_EXPORT V4L2StatefulVideoDecoder : public VideoDecoderMixin {
+   base::TimeDelta idle_poll_delay_ GUARDED_BY_CONTEXT(sequence_checker_) =
+       base::Milliseconds(10);
+ 
++  // chromium-frame (patch 0040). A re-Initialize() waiting for a drain to
++  // end (iris, see Initialize()), and its count for the timeout.
++  struct DeferredInitialize {
++    VideoDecoderConfig config;
++    InitCB init_cb;
++    PipelineOutputCB output_cb;
++  };
++  std::optional<DeferredInitialize> deferred_initialize_
++      GUARDED_BY_CONTEXT(sequence_checker_);
++  uint64_t deferred_initialize_id_ GUARDED_BY_CONTEXT(sequence_checker_) = 0;
++  // Set by RunDeferredInitialize(): that Initialize() does not wait again.
++  bool reinitialize_now_ GUARDED_BY_CONTEXT(sequence_checker_) = false;
++  // Bitstream was queued on this session since it was opened or its last
++  // drain ended. Unlike |input_since_last_drain_|, a kept Reset() (iris)
++  // doesn't clear it: that bitstream still decodes in the driver.
++  bool undrained_input_ GUARDED_BY_CONTEXT(sequence_checker_) = false;
++  // The end of stream at the head of |decoder_buffer_and_callbacks_| had its
++  // V4L2_DEC_CMD_STOP refused by iris with EBUSY: the earliest time to send
++  // it again (null if no STOP is refused), whether a RetryRefusedStop() is
++  // posted, and a count that cancels an OnRefusedStopDeadline().
++  base::TimeTicks stop_next_attempt_ GUARDED_BY_CONTEXT(sequence_checker_);
++  bool stop_retry_posted_ GUARDED_BY_CONTEXT(sequence_checker_) = false;
++  uint64_t refused_stop_id_ GUARDED_BY_CONTEXT(sequence_checker_) = 0;
++  // RetireIrisSession() is closing the old session; only OnSessionRetired()
++  // ends this (Reset() doesn't, Decode() fails meanwhile).
++  bool retiring_session_ GUARDED_BY_CONTEXT(sequence_checker_) = false;
++  // |client_| was asked to apply a resolution change
++  // (PrepareChangeResolution()) and has neither called
++  // ApplyResolutionChange() nor been Reset() since. If RetireIrisSession()
++  // closes the session it belongs to, it is stale: its
++  // ApplyResolutionChange() is ignored, and the new session's resolution
++  // change is not announced before that or a Reset() (VideoDecoderPipeline
++  // holds one request at a time).
++  bool resolution_change_requested_ GUARDED_BY_CONTEXT(sequence_checker_) =
++      false;
++  bool stale_resolution_change_ GUARDED_BY_CONTEXT(sequence_checker_) = false;
++
+   // Iris driver timestamp tokens (see DriverTimestampFor()), in
+   // microseconds. |pts_by_token_| holds the tokens of the current segment
+   // whose pictures may still come.
+@@ -354,6 +419,11 @@ class MEDIA_GPU_EXPORT V4L2StatefulVideoDecoder : public VideoDecoderMixin {
+   base::WeakPtrFactory<V4L2StatefulVideoDecoder> weak_ptr_factory_for_events_;
+   base::WeakPtrFactory<V4L2StatefulVideoDecoder>
+       weak_ptr_factory_for_CAPTURE_availability_;
++  // chromium-frame (patch 0040): the tasks of a re-Initialize() waiting for
++  // a drain or a closed session; SetErrorState() and TearDownSession() don't
++  // invalidate them.
++  base::WeakPtrFactory<V4L2StatefulVideoDecoder>
++      weak_ptr_factory_for_reinitialize_;
+ };
+ 
+ }  // namespace media

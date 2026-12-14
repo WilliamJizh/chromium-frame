@@ -1,0 +1,37 @@
+chromium-frame 0016: Vulkan YCbCr sampler: BT.2020 matrix for BT.2020 video
+
+What: CreateVulkanYcbcrConversionInfo() picks
+VK_SAMPLER_YCBCR_MODEL_CONVERSION_YCBCR_2020 when the image's colour space
+has the BT.2020 non-constant-luminance matrix. Before, everything that was
+not BT.709 got the BT.601 model.
+Why: with 0014/0015, 10-bit video reaches the display compositor, canvas and
+the WebGL copy as one externally sampled P010 SharedImage, converted to RGB
+by this sampler. 10-bit video is mostly BT.2020 (HDR10, HLG, SDR BT.2020);
+decoding its Y'CbCr with the BT.601 matrix shifts every saturated colour (on
+tools/test-xr media/cc_hevc_1920x1080_30_10bit_bt2020.mp4, red 200,32,32 comes
+out about 155,56,41 in an ffmpeg model of that error; correct: 200,33,33).
+The same applies to NV12/8-bit BT.2020 frames. Constant-luminance BT.2020
+has no Vulkan model and is unchanged.
+Not covered: transfer functions. PQ/HLG frames still reach Skia as
+non-linear BT.2020 RGB, and SDR output depends on Chromium's own HDR-to-SDR
+tone mapping in viz; this patch doesn't touch it and it is untested here.
+Origin: new for chromium-frame.
+
+diff --git a/gpu/command_buffer/service/skia_utils.cc b/gpu/command_buffer/service/skia_utils.cc
+index ca79108..d18ee18 100644
+--- a/gpu/command_buffer/service/skia_utils.cc
++++ b/gpu/command_buffer/service/skia_utils.cc
+@@ -451,6 +451,13 @@ CreateVulkanYcbcrConversionInfo(
+         (color_space.GetMatrixID() == gfx::ColorSpace::MatrixID::BT709)
+             ? VK_SAMPLER_YCBCR_MODEL_CONVERSION_YCBCR_709
+             : VK_SAMPLER_YCBCR_MODEL_CONVERSION_YCBCR_601;
++    // chromium-frame 0016: BT.2020 non-constant-luminance YCbCr (HDR10, HLG
++    // and SDR BT.2020 video) has its own Vulkan model; decoding it with the
++    // BT.601 matrix shifts every colour. Constant-luminance BT.2020 has no
++    // Vulkan model and keeps the old behaviour.
++    if (color_space.GetMatrixID() == gfx::ColorSpace::MatrixID::BT2020_NCL) {
++      ycbcr_model = VK_SAMPLER_YCBCR_MODEL_CONVERSION_YCBCR_2020;
++    }
+     VkSamplerYcbcrRange ycbcr_range =
+         (color_space.GetRangeID() == gfx::ColorSpace::RangeID::FULL)
+             ? VK_SAMPLER_YCBCR_RANGE_ITU_FULL

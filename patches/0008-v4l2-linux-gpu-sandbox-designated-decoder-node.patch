@@ -1,0 +1,175 @@
+chromium-frame 0008: V4L2 decode with the GPU sandbox on (desktop Linux)
+
+What: (1) V4L2Device::EnumerateDevicesForType(kDecoder) and
+GetSupportedV4L2DecoderConfigs() try the designated decoder node
+/dev/video-dec0 (ChromeOS naming) before scanning /dev/video0..255; when it is
+a decoder, the scan is skipped. (2) FilePermissionsForGpu() on desktop Linux
+builds with USE_V4L2_CODEC grants the GPU process broker read-write on
+/dev/video-dec0 when accelerated video decode is enabled. Nothing else.
+Why: on desktop Linux the GPU process opens the decoder lazily, after the
+seccomp sandbox is up; every open() then goes through the broker, whose
+desktop list (AddStandardGpuPermissions) has no V4L2 node, so with the
+sandbox engaged the decoder could not be opened for any codec. The ChromeOS
+V4L2 grants (AddV4L2GpuPermissions: /dev/video-decN, /dev/media-decN, image
+processor, JPEG, encoder nodes) are installed only in the ChromeOS/CastOS
+branches; the stateful decoder needs only the decoder node: MMAP buffers are
+exported with VIDIOC_EXPBUF (GpuProcessPolicy allows every ioctl), there is
+no media request node (stateless API only) and no image processor when the
+driver outputs NV12. The broker matches the path string and opens exactly
+that path, so the kernel follows the symlink (/dev/video-dec0 ->
+/dev/video22 on the Steam Frame) and the target needs no entry.
+Where the decoder runs: in the GPU process. Out-of-process video decoding
+(utility process with the kHardwareVideoDecoding sandbox) is compiled only
+when enable_oop_video_decoder = is_chromeos && use_linux_video_acceleration
+(media/media_options.gni), so GpuProcessPolicy (bpf_gpu_policy_linux.cc;
+GetGpuProcessSandbox() picks it on non-ChromeOS, non-Cast arm64) is the
+policy that applies.
+Designated node check: capability enumeration stops at
+/dev/video-dec0 only if that node yielded decoder configurations and its
+CAPTURE queue offers a raw pixel format (what EnumerateDevicesForType()
+checks for session discovery); otherwise its configurations are dropped and
+the /dev/videoN scan goes on. Before, any OUTPUT format there ended the scan,
+e.g. an encoder's raw NV12.
+Origin: new for chromium-frame. Ported to
+159.0.8154.58 against the files as left by patches 0001-0007.
+
+diff --git a/content/common/gpu_pre_sandbox_hook_linux.cc b/content/common/gpu_pre_sandbox_hook_linux.cc
+index 2e53794..82501ea 100644
+--- a/content/common/gpu_pre_sandbox_hook_linux.cc
++++ b/content/common/gpu_pre_sandbox_hook_linux.cc
+@@ -191,6 +191,27 @@ void AddV4L2GpuPermissions(
+   }
+ }
+ 
++#if BUILDFLAG(IS_LINUX) && BUILDFLAG(USE_V4L2_CODEC)
++// Desktop Linux with V4L2 decoding (Qualcomm iris on the Steam Frame). The
++// GPU process opens the decoder after the sandbox is up (first <video>), so
++// the broker must open it. Only the designated decoder node is granted, read
++// and write (V4L2 needs O_RDWR): media/gpu/v4l2 looks for a decoder there
++// before scanning /dev/videoN. The broker matches the requested path string
++// and opens exactly that path, so a symlink (/dev/video-dec0 -> /dev/video22
++// on the Frame) is followed by the kernel and its target needs no entry.
++// Nothing else is needed for the stateful decoder: its buffers are V4L2 MMAP
++// buffers exported with VIDIOC_EXPBUF (ioctl() is allowed by
++// GpuProcessPolicy), it uses no media request node (/dev/media-decN is for the
++// stateless API) and no image processor node when the driver outputs a
++// renderable format (NV12).
++void AddV4L2LinuxDecoderPermissions(
++    std::vector<BrokerFilePermission>* permissions) {
++  static const char kDesignatedDecoderDevicePath[] = "/dev/video-dec0";
++  permissions->push_back(
++      BrokerFilePermission::ReadWrite(kDesignatedDecoderDevicePath));
++}
++#endif  // BUILDFLAG(IS_LINUX) && BUILDFLAG(USE_V4L2_CODEC)
++
+ void AddArmMaliGpuPermissions(std::vector<BrokerFilePermission>* permissions) {
+   // Device file needed by the ARM GPU userspace.
+   static const char kMali0Path[] = "/dev/mali0";
+@@ -668,6 +689,12 @@ std::vector<BrokerFilePermission> FilePermissionsForGpu(
+     }
+   }
+ 
++#if BUILDFLAG(IS_LINUX) && BUILDFLAG(USE_V4L2_CODEC)
++  if (options.accelerated_video_decode_enabled) {
++    AddV4L2LinuxDecoderPermissions(&permissions);
++  }
++#endif
++
+   AddStandardGpuPermissions(&permissions);
+   return permissions;
+ }
+diff --git a/media/gpu/v4l2/v4l2_device.cc b/media/gpu/v4l2/v4l2_device.cc
+index 7ef2332..106d9a9 100644
+--- a/media/gpu/v4l2/v4l2_device.cc
++++ b/media/gpu/v4l2/v4l2_device.cc
+@@ -922,7 +922,16 @@ void V4L2Device::EnumerateDevicesForType(Type type) {
+   // On mainline Linux we need to check a much larger number of devices, mainly
+   // because the device pattern is shared with ISP devices.
+   constexpr int kMaxDevices = 256;
+-  candidate_paths.reserve(kMaxDevices);
++  candidate_paths.reserve(kMaxDevices + 1);
++  // A decoder is looked for first at the designated decoder node (ChromeOS
++  // naming; SteamOS on the Steam Frame has /dev/video-dec0 -> /dev/video22),
++  // the only V4L2 node the desktop Linux GPU process sandbox lets the broker
++  // open (content/common/gpu_pre_sandbox_hook_linux.cc). If it is a valid
++  // decoder, the /dev/videoN scan is skipped.
++  constexpr char kDesignatedDecoderDevicePath[] = "/dev/video-dec0";
++  if (type == Type::kDecoder) {
++    candidate_paths.push_back(kDesignatedDecoderDevicePath);
++  }
+ #endif
+   for (int i = 0; i < kMaxDevices; ++i) {
+     candidate_paths.push_back(
+@@ -931,6 +940,12 @@ void V4L2Device::EnumerateDevicesForType(Type type) {
+ 
+   Devices devices;
+   for (const auto& path : candidate_paths) {
++#if !BUILDFLAG(IS_CHROMEOS)
++    if (type == Type::kDecoder && !devices.empty() &&
++        devices.front().first == kDesignatedDecoderDevicePath) {
++      break;
++    }
++#endif
+     if (!OpenDevicePath(path)) {
+       continue;
+     }
+diff --git a/media/gpu/v4l2/v4l2_utils.cc b/media/gpu/v4l2/v4l2_utils.cc
+index f2caed5..0e29ccb 100644
+--- a/media/gpu/v4l2/v4l2_utils.cc
++++ b/media/gpu/v4l2/v4l2_utils.cc
+@@ -601,9 +601,16 @@ std::optional<SupportedVideoDecoderConfigs> GetSupportedV4L2DecoderConfigs() {
+   constexpr char kVideoDevicePattern[] = "/dev/video-dec0";
+   candidate_paths.push_back(kVideoDevicePattern);
+ #else
++  // The designated decoder node (ChromeOS naming; SteamOS on the Steam Frame
++  // has /dev/video-dec0 -> /dev/video22) is tried first. It is the only V4L2
++  // node the desktop Linux GPU process sandbox lets the broker open (see
++  // content/common/gpu_pre_sandbox_hook_linux.cc); when it is a decoder, the
++  // /dev/videoN scan is skipped.
++  constexpr char kDesignatedDecoderDevicePath[] = "/dev/video-dec0";
+   constexpr char kVideoDevicePattern[] = "/dev/video";
+   constexpr int kMaxDevices = 256;
+-  candidate_paths.reserve(kMaxDevices);
++  candidate_paths.reserve(kMaxDevices + 1);
++  candidate_paths.push_back(kDesignatedDecoderDevicePath);
+   for (int i = 0; i < kMaxDevices; ++i) {
+     candidate_paths.push_back(
+         base::StringPrintf("%s%d", kVideoDevicePattern, i));
+@@ -619,6 +626,9 @@ std::optional<SupportedVideoDecoderConfigs> GetSupportedV4L2DecoderConfigs() {
+ #endif
+       continue;
+     }
++#if !BUILDFLAG(IS_CHROMEOS)
++    const size_t configs_before = supported_media_configs.size();
++#endif
+ 
+     std::vector<uint32_t> v4l2_codecs = EnumerateSupportedPixFmts(
+         base::BindRepeating(&HandledIoctl, device_fd.get()),
+@@ -656,6 +666,27 @@ std::optional<SupportedVideoDecoderConfigs> GetSupportedV4L2DecoderConfigs() {
+             /*require_encrypted=*/false));
+       }
+     }
++#if !BUILDFLAG(IS_CHROMEOS)
++    // Stop at the designated node only if it is a decoder, as
++    // V4L2Device::EnumerateDevicesForType() checks too: it yielded decoder
++    // configurations (an encoder's raw OUTPUT formats yield none) and its
++    // CAPTURE queue offers a raw pixel format.
++    if (path == kDesignatedDecoderDevicePath &&
++        supported_media_configs.size() > configs_before) {
++      const std::vector<uint32_t> capture_formats = EnumerateSupportedPixFmts(
++          base::BindRepeating(&HandledIoctl, device_fd.get()),
++          V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
++      if (std::ranges::any_of(capture_formats, [](uint32_t fmt) {
++            return Fourcc::FromV4L2PixFmt(fmt).has_value();
++          })) {
++        break;
++      }
++      // Not a decoder after all: drop what it offered and scan on.
++      supported_media_configs.erase(
++          supported_media_configs.begin() + configs_before,
++          supported_media_configs.end());
++    }
++#endif
+   }
+ 
+ #if DCHECK_IS_ON()

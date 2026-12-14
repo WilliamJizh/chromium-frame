@@ -1,0 +1,97 @@
+# chromium-frame patch series for Chromium 159.0.8154.58 (see CHROMIUM_VERSION).
+# Apply in this order from src/: tools/apply-patches.sh <src>. One patch per line;
+# '#' starts a comment. Details per patch: NOTES.md.
+
+# Tier 1a: V4L2 stateful decoder works on the Steam Frame's iris decoder
+0001-v4l2-stateful-coded-size-and-input-buffers.patch
+0002-v4l2-stateful-skip-empty-capture.patch
+# Tier 1b: HEVC through that decoder
+0003-v4l2-stateful-hevc.patch
+# Tier 1c: decoded NV12 usable by WebGL / canvas; no GBM allocations X11 can't make
+0004-webgl-linux-multiplanar-video-via-rgba.patch
+0005-ozone-x11-gbm-usage-aware-shared-image-allocation.patch
+# Tier 1d: iris firmware safety (VP9 in software; seeks keep the session: 0010)
+0006-v4l2-iris-vp9-software.patch
+# Tier 1e: AV1 hardware decode on Linux (needs the AV1 lines in args.gn)
+0007-v4l2-av1-stateful-linux-build.patch
+# Tier 1f: decode with the GPU sandbox on; robustness
+0008-v4l2-linux-gpu-sandbox-designated-decoder-node.patch
+0009-v4l2-offer-only-mapped-profiles.patch
+0010-v4l2-stateful-iris-session-seek-drain-and-errors.patch
+0011-shared-image-allocation-diagnostics.patch
+0012-video-decoder-pipeline-format-fallback-and-reset.patch
+# Tier 1g: 10-bit video as real P010 (decode, X11 import, YCbCr matrix)
+0014-v4l2-linux-main10-p010.patch
+0015-ozone-x11-import-p010-without-gbm.patch
+0016-vulkan-ycbcr-bt2020-matrix.patch
+# iris: re-Initialize() (MSE rendition change) opens a new session after the
+# running drain; a kept session decodes nothing (STOP EBUSY / stall)
+0040-v4l2-stateful-iris-reinitialize-after-drain.patch
+
+# ---------------------------------------------------------------------------
+# Tier 2: WebXR presentation. Optional and independent of the decode tiers
+# above: the whole block can be left out and nothing above changes. One
+# concern per patch; NOTES.md "Tier 2" has the evidence and compile risks.
+0020-xr-msaa-resolve-matches-shared-buffer-format.patch
+0021-webgl-linux-texsubimage-video-gpu-path.patch
+0022-xr-linux-openxr-page-framebuffer-size.patch
+0023-xr-linux-openxr-antialiasing.patch
+0024-xr-msaa-2x-on-linux-arm64.patch
+0026-xr-linux-openxr-foreign-queue-handoff.patch
+# 0025 was A/B-tested on the Steam Frame against the same build without it:
+# SteamVR app CPU time per frame 8.8-19.7 ms -> 2.9-10.3 ms, reprojections
+# 361 -> 45 (4K HEVC), GPU-bound 6K unchanged; kept (details in its header).
+0025-xr-linux-openxr-no-cpu-wait-per-frame.patch
+
+# ---------------------------------------------------------------------------
+# GPU process sandbox with driver threads (desktop Linux). Behind the feature
+# GpuSandboxWithDriverThreads (experimental, off by default; see its header).
+0027-linux-gpu-sandbox-with-driver-threads.patch
+
+# WebXR display refresh rate via XR_FB_display_refresh_rate (Linux OpenXR):
+# logs the runtime's rate list and the current rate; requests nothing.
+0028-xr-linux-openxr-display-refresh-rate.patch
+
+# Fixed OpenXR application name "Chromium Frame" on Linux, so SteamVR's
+# per-app settings key (system.generated.openxr.chromium frame.) survives updates.
+0029-xr-linux-openxr-stable-application-name.patch
+
+# The video-frame SharedImage cache records every frame it converts, so a
+# second texImage2D of the same video frame skips the YUV->RGB conversion.
+0030-media-video-frame-si-cache-record-frame-id.patch
+
+# texSubImage2D(video) of a hardware-decoded frame copies from the player's
+# cached RGBA SharedImage at the offset, instead of a new SharedImage per call.
+0031-webgl-linux-video-texsubimage-via-cached-intermediate.patch
+
+# WebXR on Linux with MSRTT (launcher webxr-msrtt=on): the page renders into a
+# texture its context owns and the frame is copied into the shared buffer, so
+# ANGLE never moves the OpenXR intermediate onto a private image.
+0032-xr-linux-msrtt-into-owned-texture.patch
+
+# WebXR: free the drawing buffer's renderbuffers and resolve framebuffer when
+# its layer is destroyed. Upstream leaked them: ~91 MiB of renderbuffers per
+# replaced layer at 3456x1728 with 2x MSAA; DRM residency grew ~115 MiB per
+# replacement, the back buffer included.
+0033-xr-drawing-buffer-free-gl-objects-on-teardown.patch
+
+# XR sandbox (Linux): read and pre-warm a Vulkan driver named in
+# VK_DRIVER_FILES / VK_ICD_FILENAMES / VK_ADD_DRIVER_FILES (the Flatpak's host
+# driver); without it WebXR fails with the sandbox on inside the package.
+0034-xr-linux-sandbox-vulkan-driver-from-loader-environment.patch
+
+# OpenXR input (Linux): Steam Frame controllers. Port of IWFDK 0004 (valve-frame
+# profile) and FramePlayer 0006 / 0017; the community Chromium XR 157 build has
+# them. Without them SteamVR remaps Touch bindings onto the Frame (B/X/Y on one
+# action, left view button exits the session).
+0035-xr-openxr-steam-frame-controller-profile.patch
+0036-xr-openxr-quest-compatible-steam-frame-gamepad.patch
+0037-xr-openxr-keep-controllers-through-steam-menu.patch
+
+# WebXR (Linux): the XR device service process retires itself after an
+# immersive session, so the next one starts in a new process. SteamVR's vrclient
+# keeps Vulkan state across xrDestroyInstance/xrCreateInstance in one process,
+# so a second session in the same process crashed it (SIGSEGV in Mesa vk_sync,
+# SIGABRT in xrCreateVulkanDeviceKHR). Browser side unchanged. Kill switch:
+# --disable-features=XrServiceProcessPerImmersiveSession.
+0038-xr-linux-service-process-per-immersive-session.patch

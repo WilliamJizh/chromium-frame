@@ -1,0 +1,16 @@
+{
+   "dashboard" : {
+      "enableDashboard" : true
+   },
+   "steam.app.1000" : {
+      "preferredRefreshRate" : 72
+   },
+   "steamvr" : {
+      "preferredRefreshRate" : 90,
+      "supersampleScale" : 1.0
+   },
+   "system.generated.openxr.another app.1" : {
+      "preferredRefreshRate" : 90,
+      "resolutionOverride" : 1728
+   }
+}

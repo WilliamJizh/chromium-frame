@@ -1,0 +1,1783 @@
+chromium-frame 0010: V4L2 stateful decoder: iris session, seek, drain and error handling
+
+One state machine for V4L2StatefulVideoDecoder (table in NOTES.md, patch
+0010 section). Replaces the stacked decoder parts of the
+former 0006 (seek keeps the iris session), 0010 (errors instead of CHECK or
+hang), 0012 (latched enqueue failures) and 0013 (LAST buffer with a
+picture), and fixes the defects listed under Why in them.
+
+What:
+- Device events: the poll() thread only reports readiness
+  (WaitOnceForEvents() no longer calls VIDIOC_DQEVENT). OnDeviceReady() runs
+  on the decoder sequence, dequeues events first, then CAPTURE buffers, so a
+  LAST buffer is classified against every source change signalled so far
+  (HandleLastBuffer() also dequeues events before deciding). One poll() is
+  outstanding at a time, for the events the state needs (POLLPRI; POLLIN
+  while CAPTURE runs; POLLOUT while bitstream is with the driver; nothing
+  while stopped for a resolution change, where vb2 would report POLLIN
+  forever); a poll() that finds the mem2mem device idle (POLLERR) is retried
+  with a growing delay instead of spinning.
+- Resolution change: recorded at the event; with CAPTURE streaming, the
+  client is told after the change's LAST buffer (pictures before it are
+  output first; 2 s fallback if a driver sends none), before the first
+  CAPTURE setup at once. Telling the client is posted, never re-entrant.
+  ApplyResolutionChange() ignores a stale request. A kept-session Reset()
+  re-asks the client for a change it was told about (the pipeline forgets it).
+- Drain: a STOP is only sent with CAPTURE streaming and no
+  resolution change pending; an end of stream with no bitstream queued since
+  Initialize(), the last drain or a Reset() completes at once. While a drain
+  is in progress no bitstream is queued (its LAST covers exactly what was
+  queued before the STOP). The drain completes after its LAST buffer once
+  every OUTPUT buffer queued before the STOP is back and START succeeds
+  (then |flush_cb_| gets kOk). A source-change LAST never completes it;
+  reconfiguring CAPTURE (STREAMOFF) aborts a drain per spec, so the STOP is
+  issued again after STREAMON (EBUSY = the driver kept it). A kept-session
+  Reset() aborts the client's flush callback, the driver's drain stays
+  owned by |drain_in_progress_|.
+- Re-Initialize(): after STREAMOFF of both queues the CAPTURE queue
+  object is dropped and stale events are discarded: CAPTURE is set up again
+  at the new stream's source change; until then an end of stream waits (or
+  completes at once if nothing was queued).
+- Errors: every ioctl failure on these paths enters the error
+  state (SetErrorState(): latch |error_status_|, invalidate both weak
+  factories, complete every queued DecodeCB in order and |flush_cb_|, each
+  once): VIDIOC_DQBUF on OUTPUT or CAPTURE, VIDIOC_QBUF on OUTPUT or CAPTURE
+  (MMAP and DMABUF), STOP, START, VIDIOC_DQEVENT, CAPTURE setup failure
+  (formerly dropped by ApplyResolutionChange()), oversize frame (0001), no
+  frame for a decoded buffer (formerly CHECK), a visible rectangle that is
+  empty or outside the coded size (formerly CHECK), a null wrapping frame
+  (formerly dereferenced). A STOP failure moves the end-of-stream callback to
+  |flush_cb_| first so it has one owner.
+- Pictures: a LAST buffer with payload is output; empty and errored
+  buffers are recycled. The MMAP release callback drops its buffer reference
+  before requeueing, so the slot is free when it looks.
+- iris session and timestamps: on a driver named "iris" Reset() keeps
+  the session (closing it mid-decode and reopening crashes the firmware).
+  Bitstream is queued with positive driver timestamp tokens, not the PTS:
+  within a segment token = PTS + offset (PTS spacing kept, equal PTS share a
+  token); every segment (start, kept Reset(), a PTS that would fall below
+  the segment floor, kNoTimestamp) starts 1 s above every token handed out
+  before, so tokens are never reused on a session and stay below
+  INT64_MAX / 1000 (vb2 nanoseconds). |pts_by_token_| maps them back; a kept
+  Reset() clears it, so pictures from before the seek are not found and are
+  dropped. Output of token T retires tokens below T (presentation order);
+  a completed drain clears the table. Other drivers keep the upstream path
+  (driver timestamp = PTS).
+- is_iris_ is detected from VIDIOC_QUERYCAP's driver name.
+Why: the former
+generation arithmetic dropped or mis-timed pictures at large PTS and changed
+non-iris behaviour; a resolution-change LAST could retire an unrelated
+drain; a failed START could report a successful flush; an end of stream
+could wait forever after re-initialisation; an old poll task could consume
+the new stream's source change; CAPTURE QBUF/DQBUF failures were only
+logged; MMAP requeue could find no free slot; a null wrapping frame was
+dereferenced.
+Origin: new for chromium-frame; the keep-session idea is yellkell/frameplayer
+docs/webxr/patches/0018. Ported to 159.0.8154.58 on top of 0001-0009.
+
+diff --git a/media/gpu/v4l2/v4l2_stateful_video_decoder.cc b/media/gpu/v4l2/v4l2_stateful_video_decoder.cc
+index 9e4a51f..17b4595 100644
+--- a/media/gpu/v4l2/v4l2_stateful_video_decoder.cc
++++ b/media/gpu/v4l2/v4l2_stateful_video_decoder.cc
+@@ -5,12 +5,15 @@
+ 
+ #include "media/gpu/v4l2/v4l2_stateful_video_decoder.h"
+ 
++#include <errno.h>
+ #include <fcntl.h>
+ #include <libdrm/drm_fourcc.h>
+ #include <poll.h>
+ #include <sys/eventfd.h>
+ #include <sys/ioctl.h>
+ 
++#include <limits>
++
+ #include "base/compiler_specific.h"
+ #include "base/containers/heap_array.h"
+ #include "base/functional/callback_helpers.h"
+@@ -18,6 +21,7 @@
+ #include "base/memory/ptr_util.h"
+ #include "base/metrics/histogram_macros.h"
+ #include "base/notimplemented.h"
++#include "base/numerics/checked_math.h"
+ #include "base/posix/eintr_wrapper.h"
+ #include "base/task/bind_post_task.h"
+ #include "base/task/sequenced_task_runner.h"
+@@ -39,6 +43,27 @@ namespace {
+ // Numerical value of ioctl() OK return value;
+ constexpr int kIoctlOk = 0;
+ 
++// Iris driver timestamp tokens (see V4L2StatefulVideoDecoder::
++// DriverTimestampFor()), in microseconds. A new segment (session start, every
++// Reset() that keeps the session) starts this far above the largest token
++// handed out so far, which leaves room for pictures that precede the
++// segment's first buffer in presentation order (B-frames, open-GOP leading
++// pictures). Tokens stay below kMaxDriverTokenUs so that vb2's u64
++// nanosecond timestamp can hold them.
++constexpr int64_t kTokenSegmentGapUs = base::Time::kMicrosecondsPerSecond;
++constexpr int64_t kMaxDriverTokenUs = std::numeric_limits<int64_t>::max() / 1000;
++// Bound on |pts_by_token_| should a driver never return pictures.
++constexpr size_t kMaxPendingTokens = 4096;
++
++// How long a resolution change waits for its LAST buffer before the CAPTURE
++// queue is reconfigured anyway (the old pictures in flight are then lost, as
++// upstream Chromium always did).
++constexpr base::TimeDelta kSourceChangeLastTimeout = base::Seconds(2);
++
++// Re-poll delays after poll() found the device idle (see OnDeviceReady()).
++constexpr base::TimeDelta kMinIdlePollDelay = base::Milliseconds(10);
++constexpr base::TimeDelta kMaxIdlePollDelay = base::Seconds(1);
++
+ int HandledIoctl(int fd, int request, void* arg) {
+   return HANDLE_EINTR(ioctl(fd, request, arg));
+ }
+@@ -52,76 +77,42 @@ void* Mmap(int fd,
+   return mmap(addr, len, prot, flags, fd, offset);
+ }
+ 
+-// This method blocks waiting for an event from either |device_fd| or
+-// |wake_event|; then if it's of the type POLLIN (meaning there's data) or
+-// POLLPRI (meaning a resolution change event) and from |device_fd|, this
+-// function calls |dequeue_callback| or |resolution_change_callback|,
+-// respectively. Since it blocks, it needs to work on its own
+-// SingleThreadTaskRunner, in this case |event_task_runner_|.
+-// TODO(mcasas): Add an error callback too.
++// This method blocks waiting for |device_events| on |device_fd| or for
++// |wake_event| and then reports what it saw through |on_ready| (the device's
++// revents, and whether |wake_event| ended the wait). It does not touch the
++// device: no VIDIOC_DQEVENT or VIDIOC_DQBUF happens here, so a wait that
++// outlives a Reset() or re-Initialize() can't consume the next stream's
++// events or buffers; |on_ready| is bound to a WeakPtr that those invalidate.
++// Since it blocks, it needs to work on its own SingleThreadTaskRunner, in
++// this case |event_task_runner_|.
+ void WaitOnceForEvents(int device_fd,
+                        int wake_event,
+-                       base::OnceClosure dequeue_callback,
+-                       base::OnceClosure resolution_change_callback) {
+-  VLOGF(5) << "Going to poll()";
++                       short device_events,
++                       base::OnceCallback<void(short, bool)> on_ready) {
++  VLOGF(5) << "Going to poll() for 0x" << std::hex << device_events;
+ 
+   // POLLERR, POLLHUP, or POLLNVAL are always return-able and anyway ignored
+-  // when set in pollfd.events.
++  // when set in pollfd.events. A mem2mem device reports POLLERR when neither
++  // queue has work: the decoder sequence then waits until it queues some.
+   // https://www.kernel.org/doc/html/v5.15/userspace-api/media/v4l/func-poll.html
+-  struct pollfd pollfds[] = {{.fd = device_fd, .events = POLLIN | POLLPRI},
++  struct pollfd pollfds[] = {{.fd = device_fd, .events = device_events},
+                              {.fd = wake_event, .events = POLLIN}};
+   constexpr int kInfiniteTimeout = -1;
+   if (HANDLE_EINTR(poll(pollfds, std::size(pollfds), kInfiniteTimeout)) <
+       kIoctlOk) {
+     PLOG(ERROR) << "Poll()ing for events failed";
++    std::move(on_ready).Run(POLLERR, /*woken=*/false);
+     return;
+   }
+ 
+-  const auto events_from_device = pollfds[0].revents;
+-  const auto other_events = pollfds[1].revents;
+-  // At least Qualcomm Venus likes to bundle events.
+-  const auto pollin_or_pollpri_event = events_from_device & (POLLIN | POLLPRI);
+-  if (pollin_or_pollpri_event) {
+-    // "POLLIN There is data to read."
+-    //  https://man7.org/linux/man-pages/man2/poll.2.html
+-    if (events_from_device & POLLIN) {
+-      std::move(dequeue_callback).Run();
+-    }
+-    // "If an event occurred (see ioctl VIDIOC_DQEVENT) then POLLPRI will be set
+-    //  in the revents field and poll() will return."
+-    // https://www.kernel.org/doc/html/v5.15/userspace-api/media/v4l/func-poll.html
+-    if (events_from_device & POLLPRI) {
+-      VLOGF(2) << "Resolution change event";
+-
+-      // Dequeue the event otherwise it'll be stuck in the driver forever.
+-      struct v4l2_event event = {};
+-      if (HandledIoctl(device_fd, VIDIOC_DQEVENT, &event) != kIoctlOk) {
+-        PLOG(ERROR) << "Failed dequeing an event";
+-        return;
+-      }
+-      // If we get an event, it must be an V4L2_EVENT_SOURCE_CHANGE since it's
+-      // the only one we're subscribed to.
+-      DCHECK_EQ(event.type,
+-                static_cast<unsigned int>(V4L2_EVENT_SOURCE_CHANGE));
+-      DCHECK(event.u.src_change.changes & V4L2_EVENT_SRC_CH_RESOLUTION);
+-
+-      std::move(resolution_change_callback).Run();
+-    }
+-    return;
++  const bool woken = pollfds[1].revents & POLLIN;
++  if (woken) {
++    // Reset the eventfd counter, or every later poll() returns at once.
++    uint64_t value = 0;
++    const auto res = HANDLE_EINTR(read(wake_event, &value, sizeof(value)));
++    PLOG_IF(ERROR, res < 0 && errno != EAGAIN) << "Error reading |wake_event|";
+   }
+-  if (other_events & POLLIN) {
+-    // Somebody woke us up because they didn't want us waiting on |device_fd|.
+-    // Do nothing.
+-    return;
+-  }
+-
+-  // This could mean that |device_fd| has become invalid (closed, maybe);
+-  // there's little we can do here.
+-  // TODO(mcasas): Use the error callback to be added.
+-  CHECK((events_from_device & (POLLERR | POLLHUP | POLLNVAL)) ||
+-        (other_events & (POLLERR | POLLHUP | POLLNVAL)));
+-  VLOG(2) << "Unhandled |events_from_device|: 0x" << std::hex
+-          << events_from_device << ", or |other_events|: 0x" << other_events;
++  std::move(on_ready).Run(pollfds[0].revents, woken);
+ }
+ 
+ // Lifted from the similarly named method in platform/drm-tests [1].
+@@ -339,6 +330,8 @@ void V4L2StatefulVideoDecoder::Initialize(const VideoDecoderConfig& config,
+     is_mtk8173_ =
+         std::string(reinterpret_cast<const char*>(caps.card)).contains("8173");
+     DVLOGF_IF(1, is_mtk8173_) << "This is an MTK8173 device (Hana, Oak)";
++    is_iris_ =
++        std::string(reinterpret_cast<const char*>(caps.driver)).contains("iris");
+   }
+ 
+   if (IsInitialized()) {
+@@ -362,6 +355,9 @@ void V4L2StatefulVideoDecoder::Initialize(const VideoDecoderConfig& config,
+     weak_ptr_factory_for_CAPTURE_availability_.InvalidateWeakPtrs();
+     cancelable_task_tracker_.TryCancelAll();
+     encoding_timestamps_.clear();
++    if (flush_cb_) {
++      std::move(flush_cb_).Run(DecoderStatus::Codes::kAborted);
++    }
+ 
+     if (OUTPUT_queue_ && !OUTPUT_queue_->Streamoff()) {
+       LOG(ERROR) << "Failed to stop (VIDIOC_STREAMOFF) |OUTPUT_queue_|.";
+@@ -369,6 +365,21 @@ void V4L2StatefulVideoDecoder::Initialize(const VideoDecoderConfig& config,
+     if (CAPTURE_queue_ && !CAPTURE_queue_->Streamoff()) {
+       LOG(ERROR) << "Failed to stop (VIDIOC_STREAMOFF) |CAPTURE_queue_|.";
+     }
++    // Both queues off returns every buffer and aborts any drain: the driver
++    // is back in its initialization state and signals the new stream's
++    // format with a new V4L2_EVENT_SOURCE_CHANGE, so CAPTURE is set up from
++    // scratch then (until it is, an end of stream can't start a drain). A
++    // source change still queued from the old stream is dropped.
++    CAPTURE_queue_.reset();
++    while (true) {
++      struct v4l2_event stale_event = {};
++      if (HandledIoctl(device_fd_.get(), VIDIOC_DQEVENT, &stale_event) !=
++              kIoctlOk ||
++          !stale_event.pending) {
++        break;
++      }
++    }
++    ResetStreamState();
+   }
+ 
+   framerate_control_ = std::make_unique<V4L2FrameRateControl>(
+@@ -446,6 +457,8 @@ void V4L2StatefulVideoDecoder::Initialize(const VideoDecoderConfig& config,
+   if (is_h264) {
+     h264_frame_reassembler_ = std::make_unique<H264FrameReassembler>();
+   }
++  input_since_last_drain_ = false;
++  error_status_.reset();
+ 
+   std::move(init_cb).Run(DecoderStatus::Codes::kOk);
+ }
+@@ -469,71 +482,58 @@ void V4L2StatefulVideoDecoder::Decode(scoped_refptr<DecoderBuffer> buffer,
+       return;
+     }
+   }
++  if (error_status_) {
++    // See SetErrorState(): this session can't output pictures any more.
++    std::move(decode_cb).Run(*error_status_);
++    return;
++  }
+ 
+   if (buffer->end_of_stream()) {
+-    if (!event_task_runner_) {
+-      // Receiving Flush before any "normal" Decode() calls. This is a bit of a
+-      // contrived situation but possible, nonetheless ,and also a test case.
+-      std::move(decode_cb).Run(DecoderStatus::Codes::kOk);
+-      return;
+-    }
+-
++    // An end of stream marks a frame boundary: queue the last fragments the
++    // reassembler holds. Their DecodeCB is a no-op; if they can't be queued
++    // the error is latched (SetErrorState()) and this flush reports it.
+     if (h264_frame_reassembler_ && h264_frame_reassembler_->HasFragments()) {
+       decoder_buffer_and_callbacks_.emplace(
+           h264_frame_reassembler_->AssembleAndFlushFragments(),
+           base::DoNothing());
+-      TryAndEnqueueOUTPUTQueueBuffers();
+     }
++    // The end of stream waits in |decoder_buffer_and_callbacks_| until
++    // everything before it is queued; TryAndEnqueueOUTPUTQueueBuffers() then
++    // completes it at once if no bitstream was queued since the last drain
++    // (or Initialize(), or Reset()), or starts a drain (V4L2_DEC_CMD_STOP)
++    // once CAPTURE is streaming and no other drain or resolution change is
++    // in progress.
++    decoder_buffer_and_callbacks_.emplace(std::move(buffer),
++                                          std::move(decode_cb));
++  } else {
++    PrintAndTraceQueueStates(FROM_HERE);
++
++    if (VideoCodecProfileToVideoCodec(config_.profile()) == VideoCodec::kH264) {
++      auto processed_buffer_and_decode_cbs = h264_frame_reassembler_->Process(
++          std::move(buffer), std::move(decode_cb));
++      // If Process() returns nothing, then it swallowed its arguments and
++      // there's nothing further to do. Otherwise, just treat whatever it
++      // returned as a normal sequence of DecoderBuffer + DecodeCB.
++      if (processed_buffer_and_decode_cbs.empty()) {
++        return;
++      }
++      for (auto& a : processed_buffer_and_decode_cbs) {
++        decoder_buffer_and_callbacks_.push(std::move(a));
++      }
+ 
+-    const bool is_pending_work = !decoder_buffer_and_callbacks_.empty();
+-    const bool decoding = !!CAPTURE_queue_;
+-    if (is_pending_work || !decoding) {
+-      // We still have |buffer|s that haven't been enqueued in |OUTPUT_queue_|,
+-      // or we're not decoding yet; if we were to SendStopCommand(), they would
+-      // not be processed. So let's store the end_of_stream() |buffer| for
+-      // later processing.
++    } else {
++      // VP8, VP9 and HEVC. The pipeline hands HEVC over as one whole access
++      // unit per DecoderBuffer, in Annex B with parameter sets ahead of key
++      // frames, which is what stateful drivers (Qualcomm iris on the Steam
++      // Frame) take, so unlike H.264 it needs no reassembly.
+       decoder_buffer_and_callbacks_.emplace(std::move(buffer),
+                                             std::move(decode_cb));
+-      return;
+-    }
+-
+-    if (!OUTPUT_queue_->SendStopCommand()) {
+-      std::move(decode_cb).Run(DecoderStatus::Codes::kFailed);
+-      return;
+     }
+-
+-    RearmCAPTUREQueueMonitoring();
+-    flush_cb_ = std::move(decode_cb);
+-    return;
+-  }
+-
+-  PrintAndTraceQueueStates(FROM_HERE);
+-
+-  if (VideoCodecProfileToVideoCodec(config_.profile()) == VideoCodec::kH264) {
+-    auto processed_buffer_and_decode_cbs = h264_frame_reassembler_->Process(
+-        std::move(buffer), std::move(decode_cb));
+-    // If Process() returns nothing, then it swallowed its arguments and
+-    // there's nothing further to do. Otherwise, just treat whatever it
+-    // returned as a normal sequence of DecoderBuffer + DecodeCB.
+-    if (processed_buffer_and_decode_cbs.empty()) {
+-      return;
+-    }
+-    for (auto& a : processed_buffer_and_decode_cbs) {
+-      decoder_buffer_and_callbacks_.push(std::move(a));
+-    }
+-
+-  } else {
+-    // VP8, VP9 and HEVC. The pipeline hands HEVC over as one whole access
+-    // unit per DecoderBuffer, in Annex B with parameter sets ahead of key
+-    // frames, which is what stateful drivers (Qualcomm iris on the Steam
+-    // Frame) take, so unlike H.264 it needs no reassembly.
+-    decoder_buffer_and_callbacks_.emplace(std::move(buffer),
+-                                          std::move(decode_cb));
+   }
+ 
+   if (!TryAndEnqueueOUTPUTQueueBuffers()) {
+-    // All accepted entries in |decoder_buffer_and_callbacks_| must have had
+-    // their |decode_cb|s Run() from inside TryAndEnqueueOUTPUTQueueBuffers().
++    // In the error state: every accepted entry in
++    // |decoder_buffer_and_callbacks_| had its |decode_cb| Run().
+     return;
+   }
+ 
+@@ -562,6 +562,50 @@ void V4L2StatefulVideoDecoder::Reset(base::OnceClosure closure) {
+         FROM_HERE, std::move(closure));
+   };
+ 
++  if (is_iris_ && IsInitialized() && !error_status_) {
++    // Qualcomm iris (Steam Frame): keep the session, both queues streaming and
++    // the device monitoring as they are. Closing the session and opening a
++    // new one right away, as below, crashes the video firmware. Bitstream
++    // already queued still decodes; its pictures carry tokens of an older
++    // segment, which are no longer in |pts_by_token_|, and are dropped
++    // (FramePlayer does the same on this hardware).
++    if (h264_frame_reassembler_) {
++      h264_frame_reassembler_ = std::make_unique<H264FrameReassembler>();
++    }
++    while (!decoder_buffer_and_callbacks_.empty()) {
++      auto media_decode_cb =
++          std::move(decoder_buffer_and_callbacks_.front().second);
++      decoder_buffer_and_callbacks_.pop();
++      std::move(media_decode_cb).Run(DecoderStatus::Codes::kAborted);
++    }
++    // The client's flush is aborted; a drain the driver is running for it
++    // (|drain_in_progress_|) stays in progress: its LAST buffer restarts
++    // decoding and no bitstream is queued before that.
++    if (flush_cb_) {
++      std::move(flush_cb_).Run(DecoderStatus::Codes::kAborted);
++    }
++    pts_by_token_.clear();
++    StartNewTokenSegment();
++    encoding_timestamps_.clear();
++    input_since_last_drain_ = false;
++    if (source_change_pending_ && source_change_notified_) {
++      // |client_| was told about a resolution change and may have deferred it
++      // until its frames came back; VideoDecoderPipeline::ResetTask() has
++      // just forgotten it and the driver won't send the event again on a
++      // kept session. Ask again once the Reset() has completed
++      // (|scoped_trampoline_reset| posts that first), when |client_| has no
++      // frames pending and can apply it at once. A change |client_| was not
++      // told about yet is told about when its LAST buffer arrives.
++      std::move(scoped_trampoline_reset).Invoke();
++      base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++          FROM_HERE,
++          base::BindOnce(
++              &V4L2StatefulVideoDecoder::RequestPendingResolutionChange,
++              weak_ptr_factory_for_events_.GetWeakPtr()));
++    }
++    return;
++  }
++
+   // Invalidate pointers from and cancel all hypothetical in-flight requests
+   // to the WaitOnceForEvents() routine.
+   weak_ptr_factory_for_events_.InvalidateWeakPtrs();
+@@ -593,6 +637,11 @@ void V4L2StatefulVideoDecoder::Reset(base::OnceClosure closure) {
+   event_task_runner_.reset();
+   ReleaseDecoderInstanceSlot();
+   encoding_timestamps_.clear();
++  ResetStreamState();
++  // A new session (new device fd) starts its tokens from scratch.
++  max_token_us_ = 0;
++  token_floor_us_ = 0;
++  error_status_.reset();
+ 
+   if (flush_cb_) {
+     std::move(flush_cb_).Run(DecoderStatus::Codes::kAborted);
+@@ -627,11 +676,115 @@ bool V4L2StatefulVideoDecoder::IsPlatformDecoder() const {
+ void V4L2StatefulVideoDecoder::ApplyResolutionChange() {
+   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+   DVLOGF(2);
+-  // It's possible that we have been Reset()ed in the interval between receiving
+-  // the resolution change event in WaitOnceForEvents() (in a background thread)
+-  // and arriving here from our |client_|. Check if that's the case.
+-  if (IsInitialized())
+-    InitializeCAPTUREQueue();
++  // It's possible that we have been Reset() or re-Initialize()d in the
++  // interval between telling |client_| and arriving here. Check if that's the
++  // case.
++  if (!IsInitialized() || error_status_ || !source_change_pending_) {
++    return;
++  }
++
++  // Setting up CAPTURE again streams the old queue off, which aborts an
++  // explicit drain the driver was running (V4L2 decoder interface, "Drain").
++  // Its bitstream is still queued, so it is issued again below.
++  const bool reissue_stop = drain_in_progress_;
++  drain_last_seen_ = false;
++
++  // If the CAPTURE queue can't be set up (e.g. no output format the pipeline
++  // can use), nothing will ever be decoded: report it instead of leaving
++  // decodes and flushes waiting forever.
++  if (!InitializeCAPTUREQueue()) {
++    if (!error_status_) {
++      SetErrorState(DecoderStatus::Codes::kPlatformDecodeFailure,
++                    "Failed to configure |CAPTURE_queue_|");
++    }
++    return;
++  }
++  source_change_pending_ = false;
++  source_change_last_seen_ = false;
++  source_change_notified_ = false;
++  work_queued_since_poll_armed_ = true;
++
++  if (reissue_stop) {
++    int error = 0;
++    if (!SendDecoderCommand(V4L2_DEC_CMD_STOP, &error)) {
++      if (error != EBUSY) {
++        SetErrorState(DecoderStatus::Codes::kPlatformDecodeFailure,
++                      "Failed to restart a drain after a resolution change");
++        return;
++      }
++      // EBUSY: this driver kept the drain running across the CAPTURE
++      // restart; its LAST buffer is still to come.
++      VLOGF(2) << "Drain survived the CAPTURE queue restart";
++    }
++  }
++
++  if (!ServiceQueues()) {
++    return;
++  }
++  RearmCAPTUREQueueMonitoring();
++}
++
++void V4L2StatefulVideoDecoder::NotifySourceChangeIfReady() {
++  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
++  if (!source_change_pending_ || source_change_notified_) {
++    return;
++  }
++  // With CAPTURE streaming, the pictures decoded before the change come
++  // first, the last one marked LAST; reconfiguring before that would lose
++  // them. Before the first CAPTURE setup there is nothing to wait for.
++  if (CAPTURE_queue_ && CAPTURE_queue_->IsStreaming() &&
++      !source_change_last_seen_) {
++    return;
++  }
++  source_change_notified_ = true;
++  base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++      FROM_HERE,
++      base::BindOnce(&V4L2StatefulVideoDecoder::NotifyClientOfSourceChange,
++                     weak_ptr_factory_for_events_.GetWeakPtr()));
++}
++
++void V4L2StatefulVideoDecoder::NotifyClientOfSourceChange() {
++  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
++  // |client_| needs to be told of the resolution change (to wait for frames
++  // in flight etc). Once that's done it calls ApplyResolutionChange().
++  if (source_change_pending_ && source_change_notified_ && client_) {
++    client_->PrepareChangeResolution();
++  }
++}
++
++void V4L2StatefulVideoDecoder::OnSourceChangeLastTimeout(
++    uint64_t source_change_id) {
++  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
++  if (source_change_id != source_change_id_ || !source_change_pending_ ||
++      source_change_last_seen_ || source_change_notified_ || error_status_) {
++    return;
++  }
++  LOG(WARNING) << "No LAST buffer for a resolution change; reconfiguring "
++                  "the CAPTURE queue anyway";
++  source_change_last_seen_ = true;
++  NotifySourceChangeIfReady();
++}
++
++void V4L2StatefulVideoDecoder::RequestPendingResolutionChange() {
++  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
++  if (source_change_pending_ && source_change_notified_ && IsInitialized() &&
++      !error_status_ && client_) {
++    VLOGF(2) << "Asking again for the resolution change a Reset() dropped";
++    client_->PrepareChangeResolution();
++  }
++}
++
++bool V4L2StatefulVideoDecoder::SendDecoderCommand(uint32_t command,
++                                                  int* error) {
++  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
++  struct v4l2_decoder_cmd cmd = {.cmd = command};
++  if (HandledIoctl(device_fd_.get(), VIDIOC_DECODER_CMD, &cmd) != kIoctlOk) {
++    *error = errno;
++    PLOG(ERROR) << "VIDIOC_DECODER_CMD " << command << " failed";
++    return false;
++  }
++  *error = 0;
++  return true;
+ }
+ 
+ size_t V4L2StatefulVideoDecoder::GetMaxOutputFramePoolSize() const {
+@@ -723,10 +876,13 @@ bool V4L2StatefulVideoDecoder::InitializeCAPTUREQueue() {
+   // |visible_rect|, but |coded_size| of 1920x1088 because of codec block
+   // alignment of 16 samples.
+   std::optional<gfx::Rect> visible_rect = CAPTURE_queue_->GetVisibleRect();
+-  if (!visible_rect) {
++  if (!visible_rect || visible_rect->IsEmpty() ||
++      !gfx::Rect(coded_size).Contains(*visible_rect)) {
++    LOGF(ERROR) << "Unusable visible rectangle "
++                << (visible_rect ? visible_rect->ToString() : "(none)")
++                << " for coded size " << coded_size.ToString();
+     return false;
+   }
+-  CHECK(gfx::Rect(coded_size).Contains(*visible_rect));
+   visible_rect_ = *visible_rect;
+ 
+   const auto num_codec_reference_frames = GetNumberOfReferenceFrames();
+@@ -812,13 +968,9 @@ bool V4L2StatefulVideoDecoder::InitializeCAPTUREQueue() {
+   }
+ 
+   // We need to "enqueue" allocated buffers in the driver in order to use them.
+-  TryAndEnqueueCAPTUREQueueBuffers();
+-
+-  TryAndEnqueueOUTPUTQueueBuffers();
+-
+-  RearmCAPTUREQueueMonitoring();
+-
+-  return true;
++  // The caller (ApplyResolutionChange()) feeds |OUTPUT_queue_| and re-arms
++  // the device monitoring.
++  return TryAndEnqueueCAPTUREQueueBuffers();
+ }
+ 
+ std::vector<ImageProcessor::PixelLayoutCandidate>
+@@ -886,27 +1038,52 @@ size_t V4L2StatefulVideoDecoder::GetNumberOfReferenceFrames() {
+ 
+ void V4L2StatefulVideoDecoder::RearmCAPTUREQueueMonitoring() {
+   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
++  if (error_status_ || !event_task_runner_ || !IsInitialized()) {
++    return;  // See SetErrorState(): nothing more will be output.
++  }
+ 
+-  auto dequeue_callback = base::BindPostTaskToCurrentDefault(base::BindOnce(
+-      &V4L2StatefulVideoDecoder::TryAndDequeueCAPTUREQueueBuffers,
+-      weak_ptr_factory_for_events_.GetWeakPtr()));
+-  // |client_| needs to be told of a hypothetical resolution change (to wait for
+-  // frames in flight etc). Once that's done they will ping us via
+-  // ApplyResolutionChange(). We use a trampoline lambda to make sure
+-  // |weak_ptr_factory_for_events_|'s pointers have not been invalidated (e.g.
+-  // by a Reset()).
+-  auto resolution_change_callback =
+-      base::BindPostTaskToCurrentDefault(base::BindOnce(
+-          [](base::WeakPtr<VideoDecoderMixin::Client> client,
+-             base::WeakPtr<V4L2StatefulVideoDecoder> weak_this) {
+-            if (weak_this && client) {
+-              client->PrepareChangeResolution();
+-            }
+-          },
+-          client_, weak_ptr_factory_for_events_.GetWeakPtr()));
+-
+-  // Here we launch a single "wait for a |CAPTURE_queue_| event" monitoring
+-  // Task (via an infinite-wait POSIX poll()). It lives on a background
++  // What the current state waits for: events (POLLPRI) always; decoded
++  // pictures (POLLIN) while CAPTURE runs; returned bitstream buffers
++  // (POLLOUT) while any is with the driver, so that input waiting for a free
++  // OUTPUT buffer, or a drain waiting for its OUTPUT buffers, goes on even
++  // when no picture comes out. Stopped at a resolution change's LAST buffer
++  // the decoder waits for |client_| (ApplyResolutionChange()), not for the
++  // device; POLLIN is never asked for while stopped at a LAST buffer (vb2
++  // reports a dequeued LAST buffer as readable until the decoder restarts,
++  // so poll() would return at once, forever).
++  if (source_change_last_seen_) {
++    return;
++  }
++  int wanted = POLLPRI;
++  if (IsCAPTURERunning()) {
++    wanted |= POLLIN;
++  }
++  if (OUTPUT_queue_->QueuedBuffersCount() > 0) {
++    wanted |= POLLOUT;
++  }
++  if (armed_poll_events_) {
++    if ((wanted & ~armed_poll_events_) == 0) {
++      return;  // The outstanding poll() covers it.
++    }
++    // The outstanding poll() doesn't watch for something needed now: wake it;
++    // OnDeviceReady() then posts one with the right events.
++    if (wake_event_.is_valid()) {
++      const uint64_t buf = 1;
++      const auto res =
++          HANDLE_EINTR(write(wake_event_.get(), &buf, sizeof(buf)));
++      PLOG_IF(ERROR, res < 0) << "Error writing to |wake_event_|";
++    }
++    return;
++  }
++
++  armed_poll_events_ = static_cast<short>(wanted);
++  work_queued_since_poll_armed_ = false;
++  auto on_ready = base::BindPostTaskToCurrentDefault(
++      base::BindOnce(&V4L2StatefulVideoDecoder::OnDeviceReady,
++                     weak_ptr_factory_for_events_.GetWeakPtr()));
++
++  // Here we launch a single "wait for a device event" monitoring Task (via an
++  // infinite-wait POSIX poll()). It lives on a background
+   // SequencedTaskRunner whose lifetime we don't control (comes from a pool), so
+   // it can outlive this class -- this is fine, however, because upon
+   // V4L2StatefulVideoDecoder destruction:
+@@ -926,11 +1103,105 @@ void V4L2StatefulVideoDecoder::RearmCAPTUREQueueMonitoring() {
+   cancelable_task_tracker_.PostTask(
+       event_task_runner_.get(), FROM_HERE,
+       base::BindOnce(&WaitOnceForEvents, device_fd_.get(), wake_event_.get(),
+-                     std::move(dequeue_callback),
+-                     std::move(resolution_change_callback)));
++                     static_cast<short>(wanted), std::move(on_ready)));
++}
++
++void V4L2StatefulVideoDecoder::OnDeviceReady(short device_revents,
++                                             bool woken) {
++  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
++  armed_poll_events_ = 0;
++  if (!IsInitialized() || error_status_) {
++    return;
++  }
++  VLOGF(5) << "revents 0x" << std::hex << device_revents
++           << (woken ? " (woken)" : "");
++
++  // Events first: a LAST buffer dequeued below must be classified against
++  // every source change the driver has signalled so far.
++  if ((device_revents & POLLPRI) && !DequeueEvents()) {
++    return;
++  }
++  if (IsCAPTURERunning() && !DequeueCAPTUREBuffers()) {
++    return;
++  }
++  if (!ServiceQueues()) {
++    return;
++  }
++
++  // A poll() that only saw POLLERR/POLLHUP (a mem2mem device with no buffer
++  // queued on either side) would return at once if re-posted. Unless
++  // something was queued meanwhile (which re-arms anyway), poll again after a
++  // growing delay: the firmware may still signal an event for bitstream it
++  // has already returned.
++  const bool idle = !woken && !(device_revents & (POLLIN | POLLPRI | POLLOUT));
++  if (idle && !work_queued_since_poll_armed_) {
++    VLOGF(4) << "Device idle (revents 0x" << std::hex << device_revents
++             << "); polling again in " << idle_poll_delay_;
++    base::SequencedTaskRunner::GetCurrentDefault()->PostDelayedTask(
++        FROM_HERE,
++        base::BindOnce(&V4L2StatefulVideoDecoder::RearmCAPTUREQueueMonitoring,
++                       weak_ptr_factory_for_events_.GetWeakPtr()),
++        idle_poll_delay_);
++    idle_poll_delay_ = std::min(idle_poll_delay_ * 2, kMaxIdlePollDelay);
++    return;
++  }
++  idle_poll_delay_ = kMinIdlePollDelay;
++  RearmCAPTUREQueueMonitoring();
+ }
+ 
+-void V4L2StatefulVideoDecoder::TryAndDequeueCAPTUREQueueBuffers() {
++bool V4L2StatefulVideoDecoder::DequeueEvents() {
++  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
++  // |device_fd_| is non-blocking: VIDIOC_DQEVENT fails with ENOENT when
++  // there is no event.
++  while (true) {
++    struct v4l2_event event = {};
++    if (HandledIoctl(device_fd_.get(), VIDIOC_DQEVENT, &event) != kIoctlOk) {
++      if (errno == ENOENT || errno == EAGAIN) {
++        return true;
++      }
++      SetErrorState(DecoderStatus::Codes::kPlatformDecodeFailure,
++                    "VIDIOC_DQEVENT failed");
++      return false;
++    }
++    // V4L2_EVENT_SOURCE_CHANGE is the only event subscribed to.
++    if (event.type == V4L2_EVENT_SOURCE_CHANGE &&
++        (event.u.src_change.changes & V4L2_EVENT_SRC_CH_RESOLUTION)) {
++      VLOGF(2) << "Resolution change event";
++      if (!source_change_pending_ && CAPTURE_queue_ &&
++          CAPTURE_queue_->IsStreaming()) {
++        // A new change (more events before it is applied are the same one).
++        source_change_id_++;
++        base::SequencedTaskRunner::GetCurrentDefault()->PostDelayedTask(
++            FROM_HERE,
++            base::BindOnce(
++                &V4L2StatefulVideoDecoder::OnSourceChangeLastTimeout,
++                weak_ptr_factory_for_events_.GetWeakPtr(), source_change_id_),
++            kSourceChangeLastTimeout);
++      }
++      source_change_pending_ = true;
++      if (drain_last_seen_) {
++        // The LAST buffer taken for the explicit drain's was this change's
++        // (its event came after it): the decoder is stopped for the change,
++        // the drain is still in progress.
++        drain_last_seen_ = false;
++        source_change_last_seen_ = true;
++      }
++    } else {
++      VLOGF(1) << "Ignoring V4L2 event of type " << event.type;
++    }
++    if (!event.pending) {
++      return true;
++    }
++  }
++}
++
++bool V4L2StatefulVideoDecoder::IsCAPTURERunning() const {
++  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
++  return CAPTURE_queue_ && CAPTURE_queue_->IsStreaming() &&
++         !source_change_last_seen_ && !drain_last_seen_;
++}
++
++bool V4L2StatefulVideoDecoder::DequeueCAPTUREBuffers() {
+   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+   DCHECK(CAPTURE_queue_) << "|CAPTURE_queue_| must be created at this point";
+ 
+@@ -940,15 +1211,23 @@ void V4L2StatefulVideoDecoder::TryAndDequeueCAPTUREQueueBuffers() {
+   DCHECK((queue_type == V4L2_MEMORY_MMAP && use_v4l2_allocated_buffers) ||
+          (queue_type == V4L2_MEMORY_DMABUF && !use_v4l2_allocated_buffers));
+ 
+-  bool success;
+-  scoped_refptr<V4L2ReadableBuffer> dequeued_buffer;
+-  for (std::tie(success, dequeued_buffer) = CAPTURE_queue_->DequeueBuffer();
+-       success && dequeued_buffer;
+-       std::tie(success, dequeued_buffer) = CAPTURE_queue_->DequeueBuffer()) {
++  while (true) {
++    // V4L2Queue::DequeueBuffer() reports EAGAIN (nothing ready) and EPIPE
++    // (past a LAST buffer) as success without a buffer.
++    auto [success, dequeued_buffer] = CAPTURE_queue_->DequeueBuffer();
++    if (!success) {
++      SetErrorState(DecoderStatus::Codes::kPlatformDecodeFailure,
++                    "Failed to dequeue from |CAPTURE_queue_| (VIDIOC_DQBUF)");
++      return false;
++    }
++    if (!dequeued_buffer) {
++      return true;
++    }
+     PrintAndTraceQueueStates(FROM_HERE);
+ 
+-    const int64_t flat_timespec =
+-        TimeValToTimeDelta(dequeued_buffer->GetTimeStamp()).InMilliseconds();
++    const base::TimeDelta driver_timestamp =
++        TimeValToTimeDelta(dequeued_buffer->GetTimeStamp());
++    const int64_t flat_timespec = driver_timestamp.InMilliseconds();
+     if (encoding_timestamps_.contains(flat_timespec)) {
+       UMA_HISTOGRAM_TIMES(
+           "Media.PlatformVideoDecoding.Decode",
+@@ -956,123 +1235,330 @@ void V4L2StatefulVideoDecoder::TryAndDequeueCAPTUREQueueBuffers() {
+       encoding_timestamps_.erase(flat_timespec);
+     }
+ 
+-    // A buffer marked "last" indicates the end of a flush. Note that, according
+-    // to spec, this buffer may or may not have zero |bytesused|.
++    // IsError() doesn't flag a fatal error, but more a discard-this-buffer
++    // marker. This is seen -seldom- from venus driver (QC) when entering a
++    // dynamic resolution mode: the driver flushes the queue with errored
++    // buffers before sending the IsLast() buffer. Iris (Steam Frame) can
++    // also return empty CAPTURE buffers, e.g. between displayed AV1 frames.
++    // Neither is shown (the buffer's previous pixel contents would be);
++    // |dequeued_buffer| goes back to |CAPTURE_queue_| when released.
++    const bool has_picture = !dequeued_buffer->IsError() &&
++                             dequeued_buffer->GetPlaneBytesUsed(0) >
++                                 dequeued_buffer->GetPlaneDataOffset(0);
++
++    // A buffer marked "last" ends a drain, explicit or implicit (resolution
++    // change). Note that, according to spec, this buffer may or may not have
++    // zero |bytesused|. Nothing can be dequeued after it until the decoder
++    // is restarted.
+     // https://www.kernel.org/doc/html/v5.15/userspace-api/media/v4l/dev-decoder.html#drain
+     if (dequeued_buffer->IsLast()) {
+-      VLOGF(3) << "Buffer marked LAST in |CAPTURE_queue_|";
++      return HandleLastBuffer(std::move(dequeued_buffer), has_picture,
++                              driver_timestamp);
++    }
+ 
+-      // Make sure the |OUTPUT_queue_| is really empty before restarting.
+-      if (!DrainOUTPUTQueue()) {
+-        LOG(ERROR) << "Failed to drain resources from |OUTPUT_queue_|.";
++    if (has_picture) {
++      const std::optional<base::TimeDelta> timestamp =
++          PictureTimestampFor(driver_timestamp);
++      if (timestamp) {
++        if (!OutputPicture(std::move(dequeued_buffer), *timestamp)) {
++          return false;
++        }
++      } else {
++        // Decoded from bitstream queued before a Reset() that kept the
++        // session (iris).
++        VLOGF(3) << "Dropping a picture from before a Reset()";
+       }
++    } else {
++      VLOGF(3) << "Ignoring empty or errored CAPTURE buffer";
++    }
+ 
+-      // According to the spec, decoding can be restarted either sending a
+-      // "V4L2_DEC_CMD_START - the decoder will not be reset and will resume
+-      //  operation normally, with all the state from before the drain," or
+-      // sending a VIDIOC_STREAMOFF - VIDIOC_STREAMON to either queue. Since we
+-      // want to keep the state (e.g. resolution, |client_| buffers), we try
+-      // the first option.
+-      if (!CAPTURE_queue_->SendStartCommand()) {
+-        VLOGF(3) << "Failed to resume decoding after flush";
+-        // TODO(mcasas): Handle this error.
+-      }
+-      // In some cases we still have enqueued work in |OUTPUT_queue_| after
+-      // seeing the LAST buffer. This happens at least when there's a pending
+-      // resolution change (see vp80-03-segmentation-1436.ivf), that according
+-      // to [1] must be processed first.
+-      // [1] https://www.kernel.org/doc/html/v5.15/userspace-api/media/v4l/dev-decoder.html#drain
+-      const bool has_pending_OUTPUT_queue_work =
+-          OUTPUT_queue_->QueuedBuffersCount();
+-      if (flush_cb_ && !has_pending_OUTPUT_queue_work) {
+-        std::move(flush_cb_).Run(DecoderStatus::Codes::kOk);
+-      }
+-      return;
+-    } else if (dequeued_buffer->GetPlaneBytesUsed(0) <=
+-               dequeued_buffer->GetPlaneDataOffset(0)) {
+-      // Iris (Steam Frame) can return empty CAPTURE buffers, e.g. between
+-      // displayed AV1 frames. Recycle them (|dequeued_buffer| goes back to
+-      // |CAPTURE_queue_| when released) without presenting the buffer's
+-      // previous pixel contents.
+-      VLOGF(3) << "Ignoring empty CAPTURE buffer";
+-      if (!DrainOUTPUTQueue()) {
+-        LOG(ERROR) << "Failed to drain resources from |OUTPUT_queue_|.";
+-      }
+-    } else if (!dequeued_buffer->IsError()) {
+-      // IsError() doesn't flag a fatal error, but more a discard-this-buffer
+-      // marker. This is seen -seldom- from venus driver (QC) when entering a
+-      // dynamic resolution mode: the driver flushes the queue with errored
+-      // buffers before sending the IsLast() buffer.
+-      scoped_refptr<FrameResource> frame = dequeued_buffer->GetFrameResource();
+-      CHECK(frame);
++    // We just dequeued one decoded |frame|; try to reclaim |OUTPUT_queue|
++    // resources that might just have been released.
++    if (!DrainOUTPUTQueue()) {
++      SetErrorState(DecoderStatus::Codes::kPlatformDecodeFailure,
++                    "Failed to dequeue from |OUTPUT_queue_| (VIDIOC_DQBUF)");
++      return false;
++    }
++  }
++}
+ 
+-      frame->set_timestamp(TimeValToTimeDelta(dequeued_buffer->GetTimeStamp()));
+-      frame->set_color_space(config_.color_space_info().ToGfxColorSpace());
+-      frame->set_hdr_metadata(config_.hdr_metadata());
+-
+-      //  For a V4L2_MEMORY_MMAP |CAPTURE_queue_| we wrap |frame| to return
+-      //  |dequeued_buffer| to |CAPTURE_queue_|, where they are "pooled". For a
+-      //  V4L2_MEMORY_DMABUF |CAPTURE_queue_|, we don't do that because the
+-      //  VideoFrames are pooled in |client_|s;
+-      //  TryAndEnqueueCAPTUREQueueBuffers() will find them there.
+-      if (queue_type == V4L2_MEMORY_MMAP) {
+-        // Don't query |CAPTURE_queue_|'s GetVisibleRect() here because it races
+-        // with hypothetical resolution changes.
+-        CHECK(gfx::Rect(frame->coded_size()).Contains(visible_rect_));
+-        CHECK(frame->visible_rect().Contains(visible_rect_));
+-        auto wrapped_frame =
+-            frame->CreateWrappingFrame(visible_rect_,
+-                                       /*natural_size=*/visible_rect_.size());
+-
+-        // Make sure |dequeued_buffer| stays alive and its reference released as
+-        // |wrapped_frame| is destroyed, allowing -maybe- for it to get back to
+-        // |CAPTURE_queue_|s free buffers.
+-        wrapped_frame->AddDestructionObserver(
+-            base::BindPostTaskToCurrentDefault(base::BindOnce(
+-                [](scoped_refptr<V4L2ReadableBuffer> buffer,
+-                   base::WeakPtr<V4L2StatefulVideoDecoder> weak_this) {
+-                  // See also TryAndEnqueueCAPTUREQueueBuffers(), V4L2Queue is
+-                  // funny: We need to "enqueue" released buffers in the driver
+-                  // in order to use them (otherwise they would stay as "free").
+-                  if (weak_this) {
+-                    weak_this->TryAndEnqueueCAPTUREQueueBuffers();
+-                    weak_this->PrintAndTraceQueueStates(FROM_HERE);
+-                  }
+-                },
+-                std::move(dequeued_buffer),
+-                weak_ptr_factory_for_CAPTURE_availability_.GetWeakPtr())));
+-        CHECK(wrapped_frame);
+-        VLOGF(3) << wrapped_frame->AsHumanReadableString();
+-        output_cb_.Run(std::move(wrapped_frame));
+-      } else {
+-        DCHECK_EQ(queue_type, V4L2_MEMORY_DMABUF);
+-        VLOGF(3) << frame->AsHumanReadableString();
+-        framerate_control_->AttachToFrameResource(frame);
+-        output_cb_.Run(std::move(frame));
+-      }
++bool V4L2StatefulVideoDecoder::HandleLastBuffer(
++    scoped_refptr<V4L2ReadableBuffer> buffer,
++    bool has_picture,
++    base::TimeDelta driver_timestamp) {
++  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
++  VLOGF(3) << "Buffer marked LAST in |CAPTURE_queue_|";
++
++  // Record a source change the driver signalled together with this buffer
++  // before deciding whose LAST it is.
++  if (!DequeueEvents()) {
++    return false;
++  }
+ 
+-      // We just dequeued one decoded |frame|; try to reclaim |OUTPUT_queue|
+-      // resources that might just have been released.
+-      if (!DrainOUTPUTQueue()) {
+-        LOG(ERROR) << "Failed to drain resources from |OUTPUT_queue_|.";
++  // A LAST buffer with payload carries the drain's final picture: output it
++  // (unless it comes from before a Reset() that kept the session).
++  if (has_picture) {
++    const std::optional<base::TimeDelta> timestamp =
++        PictureTimestampFor(driver_timestamp);
++    if (timestamp) {
++      VLOGF(3) << "LAST buffer carries a picture";
++      if (!OutputPicture(std::move(buffer), *timestamp)) {
++        return false;
+       }
+     }
+   }
+-  LOG_IF(ERROR, !success) << "Failed dequeueing from |CAPTURE_queue_|";
+-  // Not an error if |dequeued_buffer| is empty, it's just an empty queue.
++  buffer = nullptr;
++
++  if (source_change_pending_) {
++    // End of a resolution change's implicit drain: the decoder is stopped
++    // until CAPTURE is set up again (ApplyResolutionChange(), once
++    // ServiceQueues() has told |client_|). A drain in progress and a waiting
++    // end of stream stay as they are.
++    source_change_last_seen_ = true;
++    return true;
++  }
++  if (drain_in_progress_) {
++    // End of the explicit drain (also one whose flush a Reset() aborted):
++    // MaybeCompleteDrain() restarts decoding once every OUTPUT buffer queued
++    // before the STOP is back.
++    drain_last_seen_ = true;
++    return true;
++  }
++  // Neither: restart the decoder and go on.
++  LOG(WARNING) << "LAST buffer outside of a drain or resolution change";
++  if (!CAPTURE_queue_->SendStartCommand()) {
++    SetErrorState(DecoderStatus::Codes::kPlatformDecodeFailure,
++                  "Failed to restart the decoder (V4L2_DEC_CMD_START)");
++    return false;
++  }
++  work_queued_since_poll_armed_ = true;
++  return true;
++}
++
++bool V4L2StatefulVideoDecoder::MaybeCompleteDrain() {
++  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
++  if (!drain_last_seen_) {
++    return true;
++  }
++  if (!DrainOUTPUTQueue()) {
++    SetErrorState(DecoderStatus::Codes::kPlatformDecodeFailure,
++                  "Failed to dequeue drained |OUTPUT_queue_| buffers");
++    return false;
++  }
++  if (OUTPUT_queue_->QueuedBuffersCount() > 0) {
++    // Bitstream queued before the STOP is still with the driver (or the LAST
++    // buffer was a resolution change's whose event hasn't been dequeued yet,
++    // see DequeueEvents()): wait for POLLOUT or POLLPRI.
++    VLOGF(3) << "Drain: waiting for " << OUTPUT_queue_->QueuedBuffersCount()
++             << " |OUTPUT_queue_| buffers";
++    return true;
++  }
++
++  // According to the spec, decoding can be restarted either sending a
++  // "V4L2_DEC_CMD_START - the decoder will not be reset and will resume
++  //  operation normally, with all the state from before the drain," or
++  // sending a VIDIOC_STREAMOFF - VIDIOC_STREAMON to either queue. Since we
++  // want to keep the state (e.g. resolution, |client_| buffers), we try
++  // the first option.
++  if (!CAPTURE_queue_->SendStartCommand()) {
++    SetErrorState(DecoderStatus::Codes::kPlatformDecodeFailure,
++                  "Failed to restart decoder after drain (V4L2_DEC_CMD_START)");
++    return false;
++  }
++  drain_last_seen_ = false;
++  drain_in_progress_ = false;
++  work_queued_since_poll_armed_ = true;
++  // Every picture of the bitstream queued before the STOP has been dequeued
++  // (nothing was queued after it).
++  pts_by_token_.clear();
++  if (flush_cb_) {
++    std::move(flush_cb_).Run(DecoderStatus::Codes::kOk);
++  }
++  return !error_status_;
++}
+ 
++bool V4L2StatefulVideoDecoder::ServiceQueues() {
++  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
++  if (!MaybeCompleteDrain()) {
++    return false;
++  }
++  NotifySourceChangeIfReady();
+   // There might be available resources for |CAPTURE_queue_| from previous
+   // cycles; try and make them available for the driver.
+-  TryAndEnqueueCAPTUREQueueBuffers();
++  if (CAPTURE_queue_ && !TryAndEnqueueCAPTUREQueueBuffers()) {
++    return false;
++  }
++  return TryAndEnqueueOUTPUTQueueBuffers();
++}
++
++bool V4L2StatefulVideoDecoder::OutputPicture(
++    scoped_refptr<V4L2ReadableBuffer> buffer,
++    base::TimeDelta timestamp) {
++  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
++  const v4l2_memory queue_type = CAPTURE_queue_->GetMemoryType();
++  scoped_refptr<FrameResource> frame = buffer->GetFrameResource();
++  if (!frame) {
++    // V4L2Queue couldn't describe the buffer as a frame (e.g. a CAPTURE
++    // format whose plane layout it can't derive). Fail the decode rather
++    // than the GPU process.
++    SetErrorState(DecoderStatus::Codes::kPlatformDecodeFailure,
++                  "No frame for a decoded |CAPTURE_queue_| buffer");
++    return false;
++  }
+ 
+-  TryAndEnqueueOUTPUTQueueBuffers();
++  frame->set_timestamp(timestamp);
++  frame->set_color_space(config_.color_space_info().ToGfxColorSpace());
++  frame->set_hdr_metadata(config_.hdr_metadata());
+ 
++  //  For a V4L2_MEMORY_MMAP |CAPTURE_queue_| we wrap |frame| to return
++  //  |buffer| to |CAPTURE_queue_|, where they are "pooled". For a
++  //  V4L2_MEMORY_DMABUF |CAPTURE_queue_|, we don't do that because the
++  //  VideoFrames are pooled in |client_|s;
++  //  TryAndEnqueueCAPTUREQueueBuffers() will find them there.
++  if (queue_type == V4L2_MEMORY_MMAP) {
++    // Don't query |CAPTURE_queue_|'s GetVisibleRect() here because it races
++    // with hypothetical resolution changes.
++    if (visible_rect_.IsEmpty() ||
++        !gfx::Rect(frame->coded_size()).Contains(visible_rect_) ||
++        !frame->visible_rect().Contains(visible_rect_)) {
++      SetErrorState(DecoderStatus::Codes::kPlatformDecodeFailure,
++                    "Decoded |CAPTURE_queue_| buffer doesn't hold the "
++                    "visible rectangle " +
++                        visible_rect_.ToString());
++      return false;
++    }
++    scoped_refptr<FrameResource> wrapped_frame =
++        frame->CreateWrappingFrame(visible_rect_,
++                                   /*natural_size=*/visible_rect_.size());
++    if (!wrapped_frame) {
++      SetErrorState(DecoderStatus::Codes::kPlatformDecodeFailure,
++                    "Failed to wrap a decoded |CAPTURE_queue_| frame");
++      return false;
++    }
++
++    // Make sure |buffer| stays alive and its reference released as
++    // |wrapped_frame| is destroyed, allowing -maybe- for it to get back to
++    // |CAPTURE_queue_|s free buffers.
++    wrapped_frame->AddDestructionObserver(
++        base::BindPostTaskToCurrentDefault(base::BindOnce(
++            [](scoped_refptr<V4L2ReadableBuffer> released_buffer,
++               base::WeakPtr<V4L2StatefulVideoDecoder> weak_this) {
++              // Drop the reference first: the slot only returns to
++              // |CAPTURE_queue_|'s free list when the last reference goes
++              // (V4L2BufferRefBase's destructor), and the requeue below
++              // must be able to find it.
++              released_buffer.reset();
++              if (weak_this) {
++                weak_this->OnCAPTUREBufferReleased();
++              }
++            },
++            std::move(buffer),
++            weak_ptr_factory_for_CAPTURE_availability_.GetWeakPtr())));
++    VLOGF(3) << wrapped_frame->AsHumanReadableString();
++    output_cb_.Run(std::move(wrapped_frame));
++  } else {
++    DCHECK_EQ(queue_type, V4L2_MEMORY_DMABUF);
++    VLOGF(3) << frame->AsHumanReadableString();
++    framerate_control_->AttachToFrameResource(frame);
++    output_cb_.Run(std::move(frame));
++  }
++  return true;
++}
++
++void V4L2StatefulVideoDecoder::OnCAPTUREBufferReleased() {
++  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
++  if (!IsInitialized() || error_status_ || !CAPTURE_queue_) {
++    return;
++  }
++  // See also TryAndEnqueueCAPTUREQueueBuffers(), V4L2Queue is funny: We need
++  // to "enqueue" released buffers in the driver in order to use them
++  // (otherwise they would stay as "free").
++  if (!TryAndEnqueueCAPTUREQueueBuffers()) {
++    return;
++  }
++  PrintAndTraceQueueStates(FROM_HERE);
+   RearmCAPTUREQueueMonitoring();
+ }
+ 
+-void V4L2StatefulVideoDecoder::TryAndEnqueueCAPTUREQueueBuffers() {
++base::TimeDelta V4L2StatefulVideoDecoder::DriverTimestampFor(
++    base::TimeDelta pts) {
++  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
++  if (!is_iris_) {
++    return pts;
++  }
++
++  // Within a segment the token is PTS + |token_offset_us_|, so tokens keep
++  // the PTS spacing and equal PTS (H.264 parameter sets and the slices they
++  // precede) share a token. A token that would not be above the segment's
++  // floor (a PTS more than kTokenSegmentGapUs before the segment's first
++  // one), an infinite PTS (kNoTimestamp) or an overflow starts a new segment
++  // instead: tokens are never reused, whatever the PTS.
++  int64_t token = 0;
++  if (token_offset_us_ && !pts.is_inf()) {
++    int64_t candidate = 0;
++    if (base::CheckAdd(pts.InMicroseconds(), *token_offset_us_)
++            .AssignIfValid(&candidate) &&
++        candidate > token_floor_us_ && candidate <= kMaxDriverTokenUs) {
++      token = candidate;
++    }
++  }
++  if (!token) {
++    token_floor_us_ = max_token_us_;
++    token = max_token_us_ + kTokenSegmentGapUs;
++    if (token > kMaxDriverTokenUs) {
++      // ~292000 years of tokens: not reachable in practice.
++      SetErrorState(DecoderStatus::Codes::kPlatformDecodeFailure,
++                    "Out of driver timestamps");
++      return base::Microseconds(max_token_us_);
++    }
++    int64_t offset = 0;
++    if (!pts.is_inf() &&
++        base::CheckSub(token, pts.InMicroseconds()).AssignIfValid(&offset)) {
++      token_offset_us_ = offset;
++    } else {
++      token_offset_us_.reset();
++    }
++  }
++  max_token_us_ = std::max(max_token_us_, token);
++  pts_by_token_.insert_or_assign(token, pts);
++  if (pts_by_token_.size() > kMaxPendingTokens) {
++    pts_by_token_.erase(pts_by_token_.begin());
++  }
++  return base::Microseconds(token);
++}
++
++std::optional<base::TimeDelta> V4L2StatefulVideoDecoder::PictureTimestampFor(
++    base::TimeDelta driver_timestamp) {
++  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
++  if (!is_iris_) {
++    return driver_timestamp;
++  }
++  const int64_t token = driver_timestamp.InMicroseconds();
++  const auto it = pts_by_token_.find(token);
++  if (it == pts_by_token_.end()) {
++    return std::nullopt;  // Queued before a Reset() (or unknown).
++  }
++  const base::TimeDelta pts = it->second;
++  // Pictures come in presentation order, and tokens follow it within a
++  // segment: an input with a smaller token either produced its picture
++  // already or will produce none. The token itself stays, for an input that
++  // produces several pictures (V4L2 copies its timestamp to each).
++  pts_by_token_.erase(pts_by_token_.begin(), it);
++  return pts;
++}
++
++void V4L2StatefulVideoDecoder::StartNewTokenSegment() {
++  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
++  token_offset_us_.reset();
++  token_floor_us_ = max_token_us_;
++}
++
++bool V4L2StatefulVideoDecoder::TryAndEnqueueCAPTUREQueueBuffers() {
+   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+   DCHECK(CAPTURE_queue_) << "|CAPTURE_queue_| must be created at this point";
++  if (error_status_) {
++    return false;
++  }
+   const v4l2_memory queue_type = CAPTURE_queue_->GetMemoryType();
+ 
+   DCHECK(queue_type == V4L2_MEMORY_MMAP || queue_type == V4L2_MEMORY_DMABUF);
+@@ -1082,9 +1568,11 @@ void V4L2StatefulVideoDecoder::TryAndEnqueueCAPTUREQueueBuffers() {
+   if (queue_type == V4L2_MEMORY_MMAP) {
+     while (auto v4l2_buffer = CAPTURE_queue_->GetFreeBuffer()) {
+       if (!std::move(*v4l2_buffer).QueueMMap()) {
+-        LOG(ERROR) << "CAPTURE queue failed to enqueue an MMAP buffer.";
+-        return;
++        SetErrorState(DecoderStatus::Codes::kPlatformDecodeFailure,
++                      "Failed to queue an MMAP |CAPTURE_queue_| buffer");
++        return false;
+       }
++      work_queued_since_poll_armed_ = true;
+     }
+   } else {
+     while (true) {
+@@ -1102,10 +1590,10 @@ void V4L2StatefulVideoDecoder::TryAndEnqueueCAPTUREQueueBuffers() {
+         client_->GetVideoFramePool()->NotifyWhenFrameAvailable(base::BindOnce(
+             base::IgnoreResult(&base::SequencedTaskRunner::PostTask),
+             base::SequencedTaskRunner::GetCurrentDefault(), FROM_HERE,
+-            base::BindOnce(
+-                &V4L2StatefulVideoDecoder::TryAndEnqueueCAPTUREQueueBuffers,
+-                weak_ptr_factory_for_CAPTURE_availability_.GetWeakPtr())));
+-        return;
++            base::BindOnce(&V4L2StatefulVideoDecoder::OnCAPTUREBufferReleased,
++                           weak_ptr_factory_for_CAPTURE_availability_
++                               .GetWeakPtr())));
++        return true;
+       }
+       auto frame = client_->GetVideoFramePool()->GetFrame();
+       CHECK(frame);
+@@ -1114,15 +1602,18 @@ void V4L2StatefulVideoDecoder::TryAndEnqueueCAPTUREQueueBuffers() {
+       auto v4l2_buffer = CAPTURE_queue_->GetFreeBuffer();
+       if (!v4l2_buffer) {
+         VLOGF(1) << "|CAPTURE_queue_| has no buffers";
+-        return;
++        return true;
+       }
+ 
+       if (!std::move(*v4l2_buffer).QueueDMABuf(std::move(frame))) {
+-        LOG(ERROR) << "CAPTURE queue failed to enqueue a DmaBuf buffer.";
+-        return;
++        SetErrorState(DecoderStatus::Codes::kPlatformDecodeFailure,
++                      "Failed to queue a DMABUF |CAPTURE_queue_| buffer");
++        return false;
+       }
++      work_queued_since_poll_armed_ = true;
+     }
+   }
++  return true;
+ }
+ 
+ bool V4L2StatefulVideoDecoder::DrainOUTPUTQueue() {
+@@ -1142,74 +1633,135 @@ bool V4L2StatefulVideoDecoder::DrainOUTPUTQueue() {
+ bool V4L2StatefulVideoDecoder::TryAndEnqueueOUTPUTQueueBuffers() {
+   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+   DCHECK(IsInitialized()) << "V4L2StatefulVideoDecoder must be Initialize()d";
++  if (error_status_) {
++    return false;
++  }
+ 
+   // First try to recover some free slots in |OUTPUT_queue_|.
+   if (!DrainOUTPUTQueue()) {
+-    PLOG(ERROR) << "Failed to drain resources from |OUTPUT_queue_|.";
++    // Nothing queued would ever be decoded: fail it (and what follows).
++    SetErrorState(DecoderStatus::Codes::kPlatformDecodeFailure,
++                  "Failed to dequeue from |OUTPUT_queue_| (VIDIOC_DQBUF)");
+     return false;
+   }
+ 
+-  for (std::optional<V4L2WritableBufferRef> v4l2_buffer =
+-           OUTPUT_queue_->GetFreeBuffer();
+-       v4l2_buffer && !decoder_buffer_and_callbacks_.empty();
+-       v4l2_buffer = OUTPUT_queue_->GetFreeBuffer()) {
++  while (!decoder_buffer_and_callbacks_.empty()) {
++    // Nothing goes to the driver while a drain is in progress: its LAST
++    // buffer must cover exactly the bitstream queued before its STOP (and a
++    // second STOP would fail with EBUSY). MaybeCompleteDrain() comes back
++    // here.
++    if (drain_in_progress_) {
++      break;
++    }
+     PrintAndTraceQueueStates(FROM_HERE);
+ 
+-    auto media_buffer = std::move(decoder_buffer_and_callbacks_.front().first);
+-    auto media_decode_cb =
+-        std::move(decoder_buffer_and_callbacks_.front().second);
+-    decoder_buffer_and_callbacks_.pop();
+-
+     // Every |decoder_buffer_and_callbacks_| entry is guaranteed to contain a
+     // valid DecodeCB. However, when the |h264_frame_reassembler_| is in use,
+     // not every |decoder_buffer_and_callbacks_| entry will contain a valid
+     // DecoderBuffer.
+-    if (media_buffer) {
+-      if (media_buffer->end_of_stream()) {
+-        // We had received an end_of_stream() buffer but there were still
+-        // pending |decoder_buffer_and_callbacks_|, so we stored it; we can now
+-        // process it and start the Flush.
+-        if (!OUTPUT_queue_->SendStopCommand()) {
+-          std::move(media_decode_cb).Run(DecoderStatus::Codes::kFailed);
+-          return false;
+-        }
+-        flush_cb_ = std::move(media_decode_cb);
+-        return true;
++    const scoped_refptr<DecoderBuffer>& next_buffer =
++        decoder_buffer_and_callbacks_.front().first;
++    if (next_buffer && next_buffer->end_of_stream()) {
++      if (!input_since_last_drain_) {
++        // Nothing was queued since Initialize(), the last drain or a
++        // Reset(): there is nothing to drain (and a STOP might never be
++        // answered, e.g. before CAPTURE is set up).
++        auto eos_cb = std::move(decoder_buffer_and_callbacks_.front().second);
++        decoder_buffer_and_callbacks_.pop();
++        std::move(eos_cb).Run(DecoderStatus::Codes::kOk);
++        continue;
+       }
+-
+-      CHECK_EQ(v4l2_buffer->PlanesCount(), 1u);
+-      uint8_t* dst = static_cast<uint8_t*>(v4l2_buffer->GetPlaneMapping(0));
+-      auto media_buffer_span = base::span(*media_buffer);
+-      // Nothing upstream bounds the size of a compressed frame, and the driver
+-      // may round our buffer size down: fail this decode instead of crashing
+-      // the GPU process (an 8K key frame can exceed the buffer).
+-      if (v4l2_buffer->GetPlaneSize(/*plane=*/0) < media_buffer_span.size()) {
+-        LOG(ERROR) << "Input buffer of " << media_buffer_span.size()
+-                   << " bytes doesn't fit in an |OUTPUT_queue_| buffer of "
+-                   << v4l2_buffer->GetPlaneSize(/*plane=*/0) << " bytes";
+-        std::move(media_decode_cb)
+-            .Run(DecoderStatus::Codes::kPlatformDecodeFailure);
++      // A drain only starts with both queues streaming (V4L2 decoder
++      // interface, "Drain": a STOP is accepted otherwise but does nothing)
++      // and not during a resolution change; until then the end of stream
++      // waits. ApplyResolutionChange() comes back here.
++      if (!CAPTURE_queue_ || !CAPTURE_queue_->IsStreaming() ||
++          source_change_pending_) {
++        break;
++      }
++      // The callback has one owner from here on: |flush_cb_|, which
++      // MaybeCompleteDrain() or SetErrorState() completes.
++      flush_cb_ = std::move(decoder_buffer_and_callbacks_.front().second);
++      decoder_buffer_and_callbacks_.pop();
++      if (!OUTPUT_queue_->SendStopCommand()) {
++        SetErrorState(DecoderStatus::Codes::kPlatformDecodeFailure,
++                      "Failed to start a drain (V4L2_DEC_CMD_STOP)");
+         return false;
+       }
+-      UNSAFE_TODO(
+-          memcpy(dst, media_buffer_span.data(), media_buffer_span.size()));
+-      v4l2_buffer->SetPlaneBytesUsed(0, media_buffer_span.size());
+-      VLOGF(4) << "Enqueuing " << media_buffer_span.size() << " bytes.";
+-      v4l2_buffer->SetTimeStamp(TimeDeltaToTimeVal(media_buffer->timestamp()));
++      drain_in_progress_ = true;
++      input_since_last_drain_ = false;
++      work_queued_since_poll_armed_ = true;
++      break;
++    }
+ 
+-      const int64_t flat_timespec = media_buffer->timestamp().InMilliseconds();
+-      encoding_timestamps_[flat_timespec] = base::TimeTicks::Now();
++    if (!next_buffer) {
++      // A DecodeCB the H.264 reassembler kept for a fragment.
++      auto media_decode_cb =
++          std::move(decoder_buffer_and_callbacks_.front().second);
++      decoder_buffer_and_callbacks_.pop();
++      std::move(media_decode_cb).Run(DecoderStatus::Codes::kOk);
++      continue;
++    }
+ 
+-      if (!std::move(*v4l2_buffer).QueueMMap()) {
+-        LOG(ERROR) << "Error while queuing input |media_buffer|!";
+-        std::move(media_decode_cb)
+-            .Run(DecoderStatus::Codes::kPlatformDecodeFailure);
+-        return false;
+-      }
++    std::optional<V4L2WritableBufferRef> v4l2_buffer =
++        OUTPUT_queue_->GetFreeBuffer();
++    if (!v4l2_buffer) {
++      break;  // DrainOUTPUTQueue() will free one later.
++    }
++    auto media_buffer = std::move(decoder_buffer_and_callbacks_.front().first);
++    auto media_decode_cb =
++        std::move(decoder_buffer_and_callbacks_.front().second);
++    decoder_buffer_and_callbacks_.pop();
++
++    CHECK_EQ(v4l2_buffer->PlanesCount(), 1u);
++    uint8_t* dst = static_cast<uint8_t*>(v4l2_buffer->GetPlaneMapping(0));
++    auto media_buffer_span = base::span(*media_buffer);
++    // Nothing upstream bounds the size of a compressed frame, and the driver
++    // may round our buffer size down: fail this decode instead of crashing
++    // the GPU process (an 8K key frame can exceed the buffer).
++    if (v4l2_buffer->GetPlaneSize(/*plane=*/0) < media_buffer_span.size()) {
++      LOG(ERROR) << "Input buffer of " << media_buffer_span.size()
++                 << " bytes doesn't fit in an |OUTPUT_queue_| buffer of "
++                 << v4l2_buffer->GetPlaneSize(/*plane=*/0) << " bytes";
++      std::move(media_decode_cb)
++          .Run(DecoderStatus::Codes::kPlatformDecodeFailure);
++      // With H.264 |media_decode_cb| can be a reassembler no-op and the
++      // picture's real DecodeCB a later entry: latch the error so that
++      // entry, any flush and later decodes fail too, instead of reporting
++      // success for a picture that was never decoded.
++      SetErrorState(DecoderStatus::Codes::kPlatformDecodeFailure,
++                    "A compressed frame larger than an |OUTPUT_queue_| "
++                    "buffer");
++      return false;
++    }
++    UNSAFE_TODO(
++        memcpy(dst, media_buffer_span.data(), media_buffer_span.size()));
++    v4l2_buffer->SetPlaneBytesUsed(0, media_buffer_span.size());
++    VLOGF(4) << "Enqueuing " << media_buffer_span.size() << " bytes.";
++    const base::TimeDelta driver_timestamp =
++        DriverTimestampFor(media_buffer->timestamp());
++    if (error_status_) {
++      std::move(media_decode_cb).Run(*error_status_);
++      return false;
++    }
++    v4l2_buffer->SetTimeStamp(TimeDeltaToTimeVal(driver_timestamp));
++
++    const int64_t flat_timespec = driver_timestamp.InMilliseconds();
++    encoding_timestamps_[flat_timespec] = base::TimeTicks::Now();
++
++    if (!std::move(*v4l2_buffer).QueueMMap()) {
++      LOG(ERROR) << "Error while queuing input |media_buffer|!";
++      std::move(media_decode_cb)
++          .Run(DecoderStatus::Codes::kPlatformDecodeFailure);
++      SetErrorState(DecoderStatus::Codes::kPlatformDecodeFailure,
++                    "Failed to queue an |OUTPUT_queue_| buffer");
++      return false;
+     }
++    input_since_last_drain_ = true;
++    work_queued_since_poll_armed_ = true;
+     std::move(media_decode_cb).Run(DecoderStatus::Codes::kOk);
+   }
+-  return true;
++  return !error_status_;
+ }
+ 
+ void V4L2StatefulVideoDecoder::PrintAndTraceQueueStates(
+@@ -1245,6 +1797,50 @@ bool V4L2StatefulVideoDecoder::IsInitialized() const {
+   return !!OUTPUT_queue_;
+ }
+ 
++void V4L2StatefulVideoDecoder::SetErrorState(DecoderStatus::Codes status,
++                                             const std::string& reason) {
++  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
++  LOG(ERROR) << reason;
++  MEDIA_LOG(ERROR, media_log_) << "V4L2StatefulVideoDecoder: " << reason;
++  if (!error_status_) {
++    error_status_ = status;
++  }
++
++  // Nothing can be output any more: stop servicing device events and
++  // released CAPTURE buffers.
++  weak_ptr_factory_for_events_.InvalidateWeakPtrs();
++  weak_ptr_factory_for_CAPTURE_availability_.InvalidateWeakPtrs();
++  cancelable_task_tracker_.TryCancelAll();
++  armed_poll_events_ = 0;
++
++  // Each pending callback is completed once: the queued DecodeCBs in order
++  // (an end of stream among them included), then the flush.
++  while (!decoder_buffer_and_callbacks_.empty()) {
++    auto media_decode_cb =
++        std::move(decoder_buffer_and_callbacks_.front().second);
++    decoder_buffer_and_callbacks_.pop();
++    std::move(media_decode_cb).Run(*error_status_);
++  }
++  if (flush_cb_) {
++    std::move(flush_cb_).Run(*error_status_);
++  }
++}
++
++void V4L2StatefulVideoDecoder::ResetStreamState() {
++  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
++  drain_in_progress_ = false;
++  drain_last_seen_ = false;
++  source_change_pending_ = false;
++  source_change_last_seen_ = false;
++  source_change_notified_ = false;
++  source_change_id_++;
++  input_since_last_drain_ = false;
++  armed_poll_events_ = 0;
++  work_queued_since_poll_armed_ = false;
++  idle_poll_delay_ = kMinIdlePollDelay;
++  pts_by_token_.clear();
++  StartNewTokenSegment();
++}
+ // static
+ int V4L2StatefulVideoDecoder::GetMaxNumDecoderInstances() {
+   if (!base::FeatureList::IsEnabled(media::kLimitConcurrentDecoderInstances)) {
+diff --git a/media/gpu/v4l2/v4l2_stateful_video_decoder.h b/media/gpu/v4l2/v4l2_stateful_video_decoder.h
+index 7eed560..c877d79 100644
+--- a/media/gpu/v4l2/v4l2_stateful_video_decoder.h
++++ b/media/gpu/v4l2/v4l2_stateful_video_decoder.h
+@@ -7,12 +7,16 @@
+ 
+ #include <linux/videodev2.h>
+ 
++#include <optional>
++#include <string>
++
+ #include "base/atomic_ref_count.h"
+ #include "base/containers/flat_map.h"
+ #include "base/containers/queue.h"
+ #include "base/memory/scoped_refptr.h"
+ #include "base/sequence_checker.h"
+ #include "base/task/cancelable_task_tracker.h"
++#include "base/time/time.h"
+ #include "media/base/supported_video_decoder_config.h"
+ #include "media/base/video_types.h"
+ #include "media/gpu/chromeos/video_decoder_pipeline.h"
+@@ -29,6 +33,7 @@ class H264FrameReassembler;
+ class H264Parser;
+ class V4L2FrameRateControl;
+ class V4L2Queue;
++class V4L2ReadableBuffer;
+ 
+ // V4L2StatefulVideoDecoder is an implementation of VideoDecoderMixin
+ // (an augmented media::VideoDecoder) for stateful V4L2 decoding drivers
+@@ -80,12 +85,13 @@ class MEDIA_GPU_EXPORT V4L2StatefulVideoDecoder : public VideoDecoderMixin {
+   ~V4L2StatefulVideoDecoder() override;
+ 
+   // Tries to create, configure and fill |CAPTURE_queue_|. This method, which
+-  // should be called after PollOnceForResolutionChangeEvent() has returned
+-  // true, queries the native |CAPTURE_queue_| configuration and supported
+-  // capabilities and negotiates the preferred configuration with our |client_|
+-  // (via PickDecoderOutputFormat()). It then tries to configure, stream on,
+-  // and fill in said |CAPTURE_queue_|. Returns false if any step goes wrong,
+-  // in particular any ioctl() call.
++  // should be called after a V4L2_EVENT_SOURCE_CHANGE (see
++  // ApplyResolutionChange()), queries the native |CAPTURE_queue_|
++  // configuration and supported capabilities and negotiates the preferred
++  // configuration with our |client_| (via PickDecoderOutputFormat()). It then
++  // tries to configure, stream on, and fill in said |CAPTURE_queue_|. Returns
++  // false if any step goes wrong, in particular any ioctl() call; the caller
++  // then enters the error state (see SetErrorState()).
+   bool InitializeCAPTUREQueue();
+ 
+   // Before |CAPTURE_queue_| is to be configured, we need to ask our |client_|
+@@ -100,20 +106,91 @@ class MEDIA_GPU_EXPORT V4L2StatefulVideoDecoder : public VideoDecoderMixin {
+   // default, conservative value).
+   size_t GetNumberOfReferenceFrames();
+ 
+-  // Convenience method to PostTask a wait for a |CAPTURE_queue_| event with
+-  // callbacks pointing to TryAndDequeueCAPTUREQueueBuffers() (for data
+-  // available) and InitializeCAPTUREQueue() (for re/configuration events).
++  // Device event handling. The thread behind |event_task_runner_| only
++  // poll()s and reports readiness (see WaitOnceForEvents() in the .cc); every
++  // VIDIOC_DQEVENT and VIDIOC_DQBUF happens here, on the decoder sequence, in
++  // one dispatch: source-change events are recorded before any CAPTURE buffer
++  // is looked at, so a LAST buffer can be told apart (resolution change or
++  // explicit drain). The state machine is documented in NOTES.md
++  // (chromium-frame, patch 0010).
++  //
++  // Posts one poll() for the events the current state needs (POLLPRI, plus
++  // POLLIN while CAPTURE runs and POLLOUT while bitstream is with the driver;
++  // nothing while stopped for a resolution change), unless one that covers
++  // them is already outstanding; wakes an outstanding one that doesn't.
+   void RearmCAPTUREQueueMonitoring();
++  // Target of WaitOnceForEvents(): |device_revents| as poll() returned them,
++  // |woken| if |wake_event_| ended the wait.
++  void OnDeviceReady(short device_revents, bool woken);
++  // Dequeues pending V4L2 events (non-blocking) and records a resolution
++  // change in |source_change_pending_|. Returns false in the error state.
++  bool DequeueEvents();
+   // Dequeues all the available |CAPTURE_queue_| buffers and sends their
+-  // associated VideoFrames to |output_cb_|. If all goes well, it will
+-  // RearmCAPTUREQueueMonitoring().
+-  // TODO(mcasas): Currently we also TryAndEnqueueCAPTUREQueueBuffers(), is this
+-  // a good spot for that?
+-  void TryAndDequeueCAPTUREQueueBuffers();
++  // pictures to |output_cb_|; stops at a LAST buffer (HandleLastBuffer()).
++  // Returns false in the error state.
++  bool DequeueCAPTUREBuffers();
++  // Classifies a dequeued LAST buffer (end of a resolution change's implicit
++  // drain, end of an explicit drain, or unexpected) after outputting its
++  // picture, if it has one. Returns false in the error state.
++  bool HandleLastBuffer(scoped_refptr<V4L2ReadableBuffer> buffer,
++                        bool has_picture,
++                        base::TimeDelta driver_timestamp);
++  // Completes an explicit drain whose LAST buffer was dequeued, once every
++  // OUTPUT buffer queued before its STOP is back: restarts the decoder
++  // (V4L2_DEC_CMD_START) and runs |flush_cb_|. Returns false in the error
++  // state.
++  bool MaybeCompleteDrain();
++  // Runs MaybeCompleteDrain(), tells |client_| about a resolution change that
++  // is ready to be applied, and feeds both queues. Returns false in the error
++  // state.
++  bool ServiceQueues();
++  // Tells |client_| about |source_change_pending_| once the CAPTURE queue can
++  // be reconfigured: at once if it isn't set up yet, otherwise after the
++  // change's LAST buffer (or OnSourceChangeLastTimeout()). Posted, so that
++  // |client_| never re-enters ApplyResolutionChange() from a dispatch.
++  void NotifySourceChangeIfReady();
++  void NotifyClientOfSourceChange();
++  void OnSourceChangeLastTimeout(uint64_t source_change_id);
++  // After a Reset() that kept the session (iris): asks |client_| again for a
++  // resolution change it was told about and forgot (VideoDecoderPipeline::
++  // ResetTask() drops a deferred one).
++  void RequestPendingResolutionChange();
++  // V4L2_DEC_CMD_STOP/START through |device_fd_| directly, so that |*error|
++  // is the ioctl's errno (EBUSY tells a drain that is still running).
++  bool SendDecoderCommand(uint32_t command, int* error);
++
++  // Outputs the decoded picture in |buffer|, a dequeued |CAPTURE_queue_|
++  // buffer with payload, to |output_cb_| with |timestamp|. Returns false if
++  // no frame could be made for it; the decoder is then in the error state.
++  bool OutputPicture(scoped_refptr<V4L2ReadableBuffer> buffer,
++                     base::TimeDelta timestamp);
++  // Target of an output MMAP frame's destruction: requeues free
++  // |CAPTURE_queue_| slots and makes sure the device is polled.
++  void OnCAPTUREBufferReleased();
++
++  // Driver timestamps. Other drivers get the PTS (upstream behaviour). On
++  // iris, where Reset() keeps the session, every OUTPUT buffer is queued with
++  // a positive token instead and |pts_by_token_| gives the PTS back; a
++  // picture whose token is not in it was queued before a Reset() and is
++  // dropped. Tokens follow the PTS spacing within a "segment" (some firmware
++  // derives its clock from timestamp deltas) and each segment starts above
++  // every token handed out before, so a token is never reused on a session.
++  base::TimeDelta DriverTimestampFor(base::TimeDelta pts);
++  // The PTS of a picture with |driver_timestamp|, or nullopt to drop it.
++  std::optional<base::TimeDelta> PictureTimestampFor(
++      base::TimeDelta driver_timestamp);
++  // Starts a new token segment: the next OUTPUT buffer gets a token above
++  // every one handed out so far.
++  void StartNewTokenSegment();
++
++  // True while |CAPTURE_queue_| is streaming and the decoder is not stopped
++  // at a LAST buffer.
++  bool IsCAPTURERunning() const;
+ 
+   // Tries to "enqueue" all available |CAPTURE_queue_| buffers in the driver's
+   // CAPTURE queue (V4L2Queues don't do that by default upon allocation).
+-  void TryAndEnqueueCAPTUREQueueBuffers();
++  // Returns false (in the error state) if a VIDIOC_QBUF fails.
++  bool TryAndEnqueueCAPTUREQueueBuffers();
+ 
+   // Dequeues all the available |OUTPUT_queue_| buffers. This will effectively
+   // make those available for sending further encoded chunks to the driver.
+@@ -121,8 +198,10 @@ class MEDIA_GPU_EXPORT V4L2StatefulVideoDecoder : public VideoDecoderMixin {
+   bool DrainOUTPUTQueue();
+ 
+   // Tries to "enqueue" all encoded chunks in |decoder_buffer_and_callbacks_|
+-  // in |OUTPUT_queue_|, Run()nning their respective DecodeCBs. Returns false if
+-  // any enqueueing operation's ioctl fails, true otherwise.
++  // in |OUTPUT_queue_|, Run()nning their respective DecodeCBs, and starts a
++  // drain for an end of stream once it is first in line. Nothing is queued
++  // while a drain is in progress. Returns false (in the error state) if any
++  // enqueueing operation's ioctl fails, true otherwise.
+   bool TryAndEnqueueOUTPUTQueueBuffers();
+ 
+   // Prints a VLOG with the state of |OUTPUT_queue| and |CAPTURE_queue_| for
+@@ -133,6 +212,18 @@ class MEDIA_GPU_EXPORT V4L2StatefulVideoDecoder : public VideoDecoderMixin {
+   // Returns true if this class has successfully Initialize()d.
+   bool IsInitialized() const;
+ 
++  // Decoding can't go on in this session (an ioctl failed, the
++  // |CAPTURE_queue_| could not be configured, a decoded buffer has no frame):
++  // logs |reason|, stops listening for device events and fails every pending
++  // decode and flush, each exactly once, with |status|. |status| is kept in
++  // |error_status_| so that later Decode()s fail at once instead of waiting
++  // for pictures that will never come.
++  void SetErrorState(DecoderStatus::Codes status, const std::string& reason);
++
++  // Forgets the drain, source change and polling state of the current
++  // stream (after VIDIOC_STREAMOFF or when the session is closed).
++  void ResetStreamState();
++
+   // Gives back this instance's slot in |num_decoder_instances_|, if it holds
+   // one.
+   void ReleaseDecoderInstanceSlot();
+@@ -160,8 +251,64 @@ class MEDIA_GPU_EXPORT V4L2StatefulVideoDecoder : public VideoDecoderMixin {
+   VideoDecoderConfig config_ GUARDED_BY_CONTEXT(sequence_checker_);
+   PipelineOutputCB output_cb_ GUARDED_BY_CONTEXT(sequence_checker_);
+   DecodeCB flush_cb_ GUARDED_BY_CONTEXT(sequence_checker_);
++  // Set by SetErrorState(); cleared when the session is torn down (Reset())
++  // or Initialize() succeeds.
++  std::optional<DecoderStatus::Codes> error_status_
++      GUARDED_BY_CONTEXT(sequence_checker_);
+   // Set to true when the driver identifies itself as a Mediatek 8173.
+   bool is_mtk8173_ GUARDED_BY_CONTEXT(sequence_checker_) = false;
++  // Set to true for Qualcomm's iris driver (Steam Frame). Its firmware
++  // crashes, taking down every decoder session, when a session is closed
++  // mid-decode and a new one opened right away, as Reset() does on a seek.
++  // Reset() then keeps the session (see there) and driver timestamps are
++  // tokens (see DriverTimestampFor()).
++  bool is_iris_ GUARDED_BY_CONTEXT(sequence_checker_) = false;
++
++  // Stream state (state machine: NOTES.md of chromium-frame, patch 0010).
++  // A V4L2_DEC_CMD_STOP was accepted while CAPTURE was streaming and the
++  // drain has not completed. Independent of |flush_cb_|: a Reset() that
++  // keeps the session aborts the client's flush, the driver still owns the
++  // drain. No bitstream is queued meanwhile (its LAST must cover exactly what
++  // was queued before the STOP).
++  bool drain_in_progress_ GUARDED_BY_CONTEXT(sequence_checker_) = false;
++  // The explicit drain's LAST buffer was dequeued; MaybeCompleteDrain() waits
++  // for the OUTPUT buffers queued before the STOP.
++  bool drain_last_seen_ GUARDED_BY_CONTEXT(sequence_checker_) = false;
++  // A V4L2_EVENT_SOURCE_CHANGE was dequeued and CAPTURE has not been set up
++  // for it yet.
++  bool source_change_pending_ GUARDED_BY_CONTEXT(sequence_checker_) = false;
++  // That change's LAST buffer was dequeued: the decoder is stopped until
++  // CAPTURE is set up again.
++  bool source_change_last_seen_ GUARDED_BY_CONTEXT(sequence_checker_) = false;
++  // |client_| was told (PrepareChangeResolution()).
++  bool source_change_notified_ GUARDED_BY_CONTEXT(sequence_checker_) = false;
++  // Counts source changes, so that a stale OnSourceChangeLastTimeout() does
++  // nothing.
++  uint64_t source_change_id_ GUARDED_BY_CONTEXT(sequence_checker_) = 0;
++  // Bitstream was queued in |OUTPUT_queue_| since Initialize(), the last
++  // STOP or the last Reset(): an end of stream otherwise completes at once.
++  bool input_since_last_drain_ GUARDED_BY_CONTEXT(sequence_checker_) = false;
++  // poll() events of the outstanding WaitOnceForEvents(), 0 if none.
++  short armed_poll_events_ GUARDED_BY_CONTEXT(sequence_checker_) = 0;
++  // Something was queued in the driver (buffers, a command) since the
++  // outstanding poll() was posted; a poll() that found the device idle is
++  // then re-posted.
++  bool work_queued_since_poll_armed_ GUARDED_BY_CONTEXT(sequence_checker_) =
++      false;
++  // Delay before polling again after poll() found the device idle; doubles
++  // up to a bound while it stays idle.
++  base::TimeDelta idle_poll_delay_ GUARDED_BY_CONTEXT(sequence_checker_) =
++      base::Milliseconds(10);
++
++  // Iris driver timestamp tokens (see DriverTimestampFor()), in
++  // microseconds. |pts_by_token_| holds the tokens of the current segment
++  // whose pictures may still come.
++  base::flat_map<int64_t, base::TimeDelta> pts_by_token_
++      GUARDED_BY_CONTEXT(sequence_checker_);
++  int64_t max_token_us_ GUARDED_BY_CONTEXT(sequence_checker_) = 0;
++  int64_t token_floor_us_ GUARDED_BY_CONTEXT(sequence_checker_) = 0;
++  std::optional<int64_t> token_offset_us_
++      GUARDED_BY_CONTEXT(sequence_checker_);
+ 
+   // Used only on V4L2_MEMORY_MMAP queues (e.g. Hana MT8173) to grab the visible
+   // rectangle upon |CAPTURE_queue_| configuration in InitializeCAPTUREQueue().

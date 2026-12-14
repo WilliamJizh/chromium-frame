@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>@APP_ID@</id>
+  <name>@APP_NAME@</name>
+  <summary>Chromium with hardware video decode and WebXR for the Steam Frame</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>BSD-3-Clause</project_license>
+  <description>
+    <p>Official Chromium stable with a patch series for the Valve Steam Frame: HEVC, H.264 and AV1
+    on the hardware decoder, in 2D pages and in WebXR through SteamVR.</p>
+  </description>
+  <launchable type="desktop-id">@APP_ID@.desktop</launchable>
+  <categories><category>Network</category><category>WebBrowser</category></categories>
+  <releases><release version="@VERSION@" date="@DATE@"/></releases>
+  <content_rating type="oars-1.1"/>
+</component>

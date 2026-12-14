@@ -1,0 +1,417 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>V4L2 decoder drain reproducer</title>
+<body style="margin:0;background:#000;color:#ccc;font:12px monospace">
+<div id="v"></div>
+<script>
+// Reproducer for "Failed to start a drain (V4L2_DEC_CMD_STOP): EBUSY" (fork
+// NOTES, "Drain refused with EBUSY"). Driven by repro.py over DevTools:
+//   await R.run(row, codec, iterations, seed)  ->  {row, codec, iters:[...], fails}
+// Each iteration records its outcome: ok | error (HTMLMediaElement error) |
+// stall (playing, currentTime still for 4 s) | timeout | noseek (no 'seeked') |
+// nometa | exception (setup failed, e.g. the codec is not supported).
+// Media: tools/test-decoder/make-media.sh (synthetic, 8 s, 30 fps).
+'use strict';
+const R = (() => {
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
+  // play() never settles on a stuck pipeline; never wait on it for long.
+  const playBounded = v =>
+    Promise.race([v.play().catch(() => {}), sleep(1000)]);
+  const log = (...a) => console.log('[repro]', ...a);
+  let rnd = Math.random;
+  function seeded(a) {
+    return () => { a |= 0; a = a + 0x6D2B79F5 | 0; let t = Math.imul(a ^ a >>> 15, 1 | a);
+      t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; };
+  }
+  const MIME = { h264: 'video/mp4; codecs="avc1.64001f"', hevc: 'video/mp4; codecs="hvc1.1.6.L93.B0"' };
+  const SEG = 8;  // segments of 1 s per rendition
+  let longSeconds = 600;  // the long_* rows (R.setLongSeconds())
+
+  function newVideo() {
+    const v = document.createElement('video');
+    v.muted = true; v.playsInline = true; v.width = 320; v.height = 180;
+    v.__errors = [];
+    v.addEventListener('error', () => {
+      const e = v.error;
+      v.__errors.push({ code: e && e.code, msg: e && e.message });
+      log('error', e && e.code, e && e.message);
+    });
+    document.getElementById('v').appendChild(v);
+    return v;
+  }
+  function cleanup() {
+    for (const v of document.querySelectorAll('video')) {
+      v.pause(); v.removeAttribute('src'); v.load(); v.remove();
+    }
+  }
+  function waitEvent(t, name, ms) {
+    return new Promise(res => {
+      let done = false;
+      const h = () => { if (done) return; done = true; t.removeEventListener(name, h); res(true); };
+      t.addEventListener(name, h);
+      setTimeout(() => { if (done) return; done = true; t.removeEventListener(name, h); res(false); }, ms);
+    });
+  }
+  async function fetchBuf(u) {
+    const r = await fetch(u);
+    if (!r.ok) throw new Error(`${u}: ${r.status}`);
+    return r.arrayBuffer();
+  }
+  async function append(sb, buf) {
+    sb.appendBuffer(buf);
+    if (!await waitEvent(sb, 'updateend', 10000)) throw new Error('appendBuffer timed out');
+  }
+  // MSE source: pattern[i] = rendition ('720' | '480') of segment i (1 s each).
+  // A rendition change appends that rendition's init segment first, which is
+  // a decoder config change for Chromium (flush with an end of stream, then
+  // Initialize() again on the same decoder).
+  async function mse(v, codec, pattern) {
+    const ms = new MediaSource();
+    v.src = URL.createObjectURL(ms);
+    if (!await waitEvent(ms, 'sourceopen', 5000)) throw new Error('no sourceopen');
+    const sb = ms.addSourceBuffer(MIME[codec]);
+    let last = null;
+    for (let i = 0; i < pattern.length; i++) {
+      const rend = `${codec}_${pattern[i]}`;
+      if (rend !== last) { await append(sb, await fetchBuf(`media/${rend}/init.mp4`)); last = rend; }
+      await append(sb, await fetchBuf(`media/${rend}/seg-${i + 1}.m4s`));
+    }
+    ms.endOfStream();
+    if (v.readyState < 1) await waitEvent(v, 'loadedmetadata', 5000);
+    return ms;
+  }
+  async function progressive(v, file) {
+    v.src = `media/${file}`;
+    if (!await waitEvent(v, 'loadedmetadata', 5000)) throw new Error(`no metadata for ${file}`);
+  }
+  async function seek(v, t) {
+    v.currentTime = t;
+    return waitEvent(v, 'seeked', 5000);
+  }
+  // Plays until pred() holds; 'error', 'stall' (currentTime still for 4 s
+  // while playing) or 'timeout' otherwise.
+  async function playUntil(v, pred, ms) {
+    await playBounded(v); // an error is read from v.error
+    const t0 = performance.now();
+    let last = v.currentTime, lastMove = t0;
+    while (performance.now() - t0 < ms) {
+      if (v.error) return 'error';
+      if (pred()) return 'ok';
+      const now = performance.now();
+      if (v.currentTime !== last) { last = v.currentTime; lastMove = now; }
+      else if (!v.paused && !v.ended && now - lastMove > 4000) return 'stall';
+      await sleep(20);
+    }
+    return v.error ? 'error' : 'timeout';
+  }
+  const toEnd = v => playUntil(v, () => v.ended, 20000);
+  function state(v) {
+    return { t: +v.currentTime.toFixed(3), rs: v.readyState, paused: v.paused, ended: v.ended,
+             err: v.error ? `${v.error.code} ${v.error.message}` : null };
+  }
+  const bad = o => o !== 'ok';
+
+  // Each row: async (codec, i, ctx) -> {outcome, ...}; ctx.v is the element,
+  // ctx.reload() makes a fresh one after a failure.
+  const ROWS = {
+    // Config change at 4 s (720p -> 480p). A seek lands while the decoder is
+    // flushing for the change (the renderer decodes ~0.2-0.5 s ahead of
+    // playback), then playback crosses the change again and plays to the end.
+    async mse_switch_seek(codec, i, ctx) {
+      const v = ctx.v;
+      const start = 3.0 + rnd() * 0.4, at = 3.5 + rnd() * 0.6, target = 0.5 + rnd() * 3.0;
+      if (!await seek(v, start)) return { outcome: 'noseek', start };
+      let o = await playUntil(v, () => v.currentTime >= at, 5000);
+      if (bad(o)) return { outcome: o, start, at, phase: 'approach', ...state(v) };
+      const sk = await seek(v, target);
+      if (!sk) return { outcome: 'noseek', start, at, target, ...state(v) };
+      o = await toEnd(v);
+      return { outcome: o, start, at, target, ...state(v) };
+    },
+    // Controls. The same seeks on a stream without a config change
+    // (mse_seek_no_switch, uses mse_switch_seek's steps), and the config
+    // change played through without a seek (mse_switch_play).
+    async mse_seek_no_switch(codec, i, ctx) { return ROWS.mse_switch_seek(codec, i, ctx); },
+    async mse_switch_play(codec, i, ctx) {
+      const v = ctx.v;
+      const start = 2.5 + rnd() * 1.0;
+      if (!await seek(v, start)) return { outcome: 'noseek', start };
+      const o = await toEnd(v);
+      return { outcome: o, start, ...state(v) };
+    },
+    // Seeks while the decoder reads up to the config change at 4 s, four
+    // times per iteration at random points, then plays to the end. When the
+    // demuxer returns the config change after a seek has started,
+    // DecoderStream skips its flush, resets and re-initializes, with the old
+    // rendition's bitstream still in the decoder (no drain running). Timing
+    // is random: not every seek hits that window.
+    async mse_seek_at_switch(codec, i, ctx) {
+      const v = ctx.v;
+      const seeks = [];
+      for (let k = 0; k < 4; k++) {
+        if (!await seek(v, 2.6 + rnd() * 0.6)) return { outcome: 'noseek', seeks, ...state(v) };
+        const at = 3.4 + rnd() * 0.5;
+        const o = await playUntil(v, () => v.currentTime >= at, 5000);
+        if (bad(o)) return { outcome: o, seeks, phase: 'approach', ...state(v) };
+        const target = rnd() < 0.5 ? 0.5 + rnd() * 2.0 : 4.2 + rnd() * 3.0;
+        seeks.push([+at.toFixed(2), +target.toFixed(2)]);
+        if (!await seek(v, target)) return { outcome: 'noseek', seeks, ...state(v) };
+      }
+      const o = await toEnd(v);
+      return { outcome: o, seeks, ...state(v) };
+    },
+    // Seeks across the rendition boundary while playing, with no flush in
+    // flight: A (720p, 0-4 s) -> B (480p, 4-8 s) -> A, 0.5 s of playback
+    // each, then plays to the end. Each crossing seek is a Reset() of the
+    // decoder while it holds bitstream of the other rendition, then a
+    // config change read first after the seek: the end of stream completes
+    // at once (nothing queued since the Reset()) and the re-Initialize()
+    // finds undrained input: two such re-Initialize()s per iteration (the
+    // first seek starts from the end of B, drained by the end of stream, and
+    // the final crossing at 4 s is a normal flush).
+    async mse_seek_across_switch(codec, i, ctx) {
+      const v = ctx.v;
+      const steps = [];
+      // Targets leave >= 1 s of the rendition after 0.5 s of playback, so the
+      // decoder (which reads up to about 0.5 s ahead) has not reached the
+      // change at 4 s or the end at 8 s when the next seek comes.
+      for (const t of [0.5 + rnd() * 2.0, 4.3 + rnd() * 2.0, 0.5 + rnd() * 2.0]) {
+        if (!await seek(v, t)) return { outcome: 'noseek', steps, ...state(v) };
+        const until = v.currentTime + 0.5;
+        const o = await playUntil(v, () => v.currentTime >= until, 5000);
+        steps.push(+t.toFixed(2));
+        if (bad(o)) return { outcome: o, steps, ...state(v) };
+      }
+      const o = await toEnd(v);
+      return { outcome: o, steps, ...state(v) };
+    },
+    // As above, but paused just before the change for 300 ms, so that the
+    // renderer holds its frames while the flush waits for CAPTURE buffers.
+    async mse_switch_pause_seek(codec, i, ctx) {
+      const v = ctx.v;
+      const at = 3.6 + rnd() * 0.35, target = 0.5 + rnd() * 3.0;
+      if (!await seek(v, 3.3)) return { outcome: 'noseek' };
+      let o = await playUntil(v, () => v.currentTime >= at, 5000);
+      if (bad(o)) return { outcome: o, at, phase: 'approach', ...state(v) };
+      v.pause();
+      await sleep(300);
+      if (!await seek(v, target)) return { outcome: 'noseek', at, target, ...state(v) };
+      o = await toEnd(v);
+      return { outcome: o, at, target, ...state(v) };
+    },
+    // A config change every second; random seeks every 120-400 ms while
+    // playing, then play to the end.
+    async mse_alternate_rapid_seeks(codec, i, ctx) {
+      const v = ctx.v;
+      if (!await seek(v, 0)) return { outcome: 'noseek' };
+      await playBounded(v);
+      const seeks = [];
+      const t0 = performance.now();
+      while (performance.now() - t0 < 5000) {
+        await sleep(120 + rnd() * 280);
+        if (v.error) break;
+        const target = rnd() * 7.5;
+        seeks.push(+target.toFixed(2));
+        v.currentTime = target;
+      }
+      await waitEvent(v, 'seeked', 3000);
+      const o = await toEnd(v);
+      return { outcome: o, seeks: seeks.length, ...state(v) };
+    },
+    // One rendition, endOfStream(); seeks across the end and to duration.
+    async mse_eos_seek_end(codec, i, ctx) {
+      const v = ctx.v;
+      const d = v.duration;
+      const kind = i % 3;
+      if (kind === 0) {  // seek near the end while playing, play out
+        if (!await seek(v, d - 1.0)) return { outcome: 'noseek' };
+        let o = await playUntil(v, () => v.currentTime >= d - 0.7, 4000);
+        if (bad(o)) return { outcome: o, kind, ...state(v) };
+        v.currentTime = d - rnd() * 0.3;
+        o = await toEnd(v);
+        return { outcome: o, kind, ...state(v) };
+      }
+      if (kind === 1) {  // currentTime = duration while playing, then again
+        if (!await seek(v, d - 2.0)) return { outcome: 'noseek' };
+        let o = await playUntil(v, () => v.currentTime >= d - 1.6, 4000);
+        if (bad(o)) return { outcome: o, kind, ...state(v) };
+        v.currentTime = d;
+        await waitEvent(v, 'ended', 3000);
+        v.currentTime = d;
+        await waitEvent(v, 'seeked', 3000);
+        o = await toEnd(v);
+        return { outcome: o, kind, ...state(v) };
+      }
+      // rapid seeks across the end
+      if (!await seek(v, d - 1.5)) return { outcome: 'noseek' };
+      await playBounded(v);
+      for (let k = 0; k < 8; k++) {
+        await sleep(40 + rnd() * 120);
+        v.currentTime = d - 0.6 + rnd() * 0.7;
+      }
+      await waitEvent(v, 'seeked', 3000);
+      const o = await toEnd(v);
+      return { outcome: o, kind, ...state(v) };
+    },
+    // Long plays (one iteration each): nothing may accumulate over many
+    // sessions. long_mse_switch: an MSE stream of longSeconds built from the
+    // 1 s segments (timestampOffset), switching rendition every 10 s,
+    // appended about 6 s ahead and removed behind. long_prog_4k: a
+    // progressive 3840x2160 HEVC file (make-media.sh with LONG=1) played
+    // for longSeconds.
+    async long_mse_switch(codec, i, ctx) {
+      const v = ctx.v, D = longSeconds;
+      const buf = {};
+      for (const r of ['720', '480']) {
+        buf[r] = { init: await fetchBuf(`media/${codec}_${r}/init.mp4`), segs: [] };
+        for (let j = 1; j <= SEG; j++) buf[r].segs.push(await fetchBuf(`media/${codec}_${r}/seg-${j}.m4s`));
+      }
+      const ms = new MediaSource();
+      v.src = URL.createObjectURL(ms);
+      if (!await waitEvent(ms, 'sourceopen', 5000)) return { outcome: 'nosourceopen' };
+      const sb = ms.addSourceBuffer(MIME[codec]);
+      let k = 0, last = null, switches = 0, started = false, lastT = -1, lastMove = performance.now();
+      while (!v.ended) {
+        if (v.error) return { outcome: 'error', k, switches, ...state(v) };
+        while (k < D && k < v.currentTime + 6) {
+          const r = Math.floor(k / 10) % 2 ? '480' : '720';
+          if (r !== last) { if (last) switches++; last = r; await append(sb, buf[r].init); }
+          sb.timestampOffset = k - (k % SEG);
+          await append(sb, buf[r].segs[k % SEG]);
+          k++;
+        }
+        if (k >= D && ms.readyState === 'open' && !sb.updating) ms.endOfStream();
+        if (!started) { await playBounded(v); started = true; }
+        const now = performance.now();
+        if (v.currentTime !== lastT) { lastT = v.currentTime; lastMove = now; }
+        else if (now - lastMove > 6000) return { outcome: 'stall', k, switches, ...state(v) };
+        if (sb.buffered.length && sb.buffered.start(0) < v.currentTime - 15 && !sb.updating) {
+          sb.remove(0, v.currentTime - 10);
+          await waitEvent(sb, 'updateend', 5000);
+        }
+        await sleep(250);
+      }
+      const q = v.getVideoPlaybackQuality();
+      return { outcome: v.error ? 'error' : 'ok', k, switches, dropped: q.droppedVideoFrames,
+               total: q.totalVideoFrames, ...state(v) };
+    },
+    async long_prog_4k(codec, i, ctx) {
+      const v = ctx.v, D = Math.min(longSeconds, v.duration);
+      const o = await playUntil(v, () => v.ended || v.currentTime >= D, (D + 60) * 1000);
+      const q = v.getVideoPlaybackQuality();
+      return { outcome: o, dropped: q.droppedVideoFrames, total: q.totalVideoFrames,
+               width: v.videoWidth, height: v.videoHeight, ...state(v) };
+    },
+    // Progressive file: the same three patterns.
+    async prog_seek_end(codec, i, ctx) { return ROWS.mse_eos_seek_end(codec, i, ctx); },
+    // In-band resolution change at 4 s (V4L2 source change), seeks around it
+    // and across the end.
+    async drc_seek(codec, i, ctx) {
+      const v = ctx.v;
+      const start = 2.8 + rnd() * 0.6, at = 3.6 + rnd() * 0.8, target = rnd() < 0.5 ? 0.3 + rnd() * 3 : 7.3 + rnd() * 0.6;
+      if (!await seek(v, start)) return { outcome: 'noseek', start };
+      let o = await playUntil(v, () => v.currentTime >= at, 5000);
+      if (bad(o)) return { outcome: o, start, at, phase: 'approach', ...state(v) };
+      if (!await seek(v, target)) return { outcome: 'noseek', start, at, target, ...state(v) };
+      o = await toEnd(v);
+      return { outcome: o, start, at, target, ...state(v) };
+    },
+    // In-band resolution change 0.2 s before the end: play through the change
+    // into the end of stream (the drain and the source change race), then
+    // again from a random point before the change.
+    async drc_at_end(codec, i, ctx) {
+      const v = ctx.v;
+      const start = 2.6 + rnd() * 1.2;
+      if (!await seek(v, start)) return { outcome: 'noseek', start };
+      const o = await toEnd(v);
+      return { outcome: o, start, ...state(v) };
+    },
+    // src swap on one element while playing (other codec), also near the end.
+    async src_swap(codec, i, ctx) {
+      const v = ctx.v;
+      const other = codec === 'h264' ? 'hevc' : 'h264';
+      const files = [`prog_${codec}.mp4`, `prog_${other}.mp4`];
+      await playBounded(v);
+      await playUntil(v, () => v.currentTime >= 0.5 + rnd(), 4000);
+      v.src = `media/${files[(i + 1) % 2]}`;
+      if (!await waitEvent(v, 'loadedmetadata', 5000)) return { outcome: 'nometa', ...state(v) };
+      if (!await seek(v, v.duration - 0.4 - rnd() * 0.3)) return { outcome: 'noseek', ...state(v) };
+      let o = await toEnd(v);
+      if (bad(o)) return { outcome: o, ...state(v) };
+      v.src = `media/${files[i % 2]}`;
+      if (!await waitEvent(v, 'loadedmetadata', 5000)) return { outcome: 'nometa', ...state(v) };
+      o = await playUntil(v, () => v.currentTime >= 0.5, 4000);
+      return { outcome: o, ...state(v) };
+    },
+    // Two players at once (H.264 and HEVC), both seek near the end and play out.
+    async two_players(codec, i, ctx) {
+      const v = ctx.v, w = ctx.v2;
+      const d = Math.min(v.duration, w.duration);
+      await Promise.all([seek(v, d - 1.2 - rnd() * 0.3), seek(w, d - 1.2 - rnd() * 0.3)]);
+      const [a, b] = await Promise.all([toEnd(v), toEnd(w)]);
+      await Promise.all([seek(v, 0), seek(w, 0)]);
+      const o = (a === 'ok' && b === 'ok') ? 'ok' : (a !== 'ok' ? a : b);
+      return { outcome: o, a, b, ...state(v), other: state(w) };
+    },
+  };
+
+  async function setup(row, codec) {
+    cleanup();
+    const ctx = { v: newVideo() };
+    const v = ctx.v;
+    switch (row) {
+      case 'mse_seek_no_switch':
+        await mse(v, codec, Array(SEG).fill('720')); break;
+      case 'mse_switch_seek': case 'mse_switch_pause_seek': case 'mse_switch_play':
+      case 'mse_seek_at_switch': case 'mse_seek_across_switch':
+        await mse(v, codec, ['720', '720', '720', '720', '480', '480', '480', '480']); break;
+      case 'mse_alternate_rapid_seeks':
+        await mse(v, codec, ['720', '480', '720', '480', '720', '480', '720', '480']); break;
+      case 'mse_eos_seek_end':
+        await mse(v, codec, Array(SEG).fill('720')); break;
+      case 'prog_seek_end': await progressive(v, `prog_${codec}.mp4`); break;
+      case 'long_mse_switch': break;  // the row sets up its own MediaSource
+      case 'long_prog_4k': await progressive(v, 'long_hevc_2160.mp4'); break;
+      case 'drc_seek': await progressive(v, `drc_${codec}.mp4`); break;
+      case 'drc_at_end': await progressive(v, `drcend_${codec}.mp4`); break;
+      case 'src_swap': await progressive(v, `prog_${codec}.mp4`); break;
+      case 'two_players':
+        await progressive(v, 'prog_h264.mp4');
+        ctx.v2 = newVideo();
+        await progressive(ctx.v2, 'prog_hevc.mp4');
+        break;
+      default: throw new Error(`unknown row ${row}`);
+    }
+    return ctx;
+  }
+
+  async function run(row, codec, iterations, seed, rate) {
+    rnd = seeded(seed || 1);
+    const out = { row, codec, iters: [], fails: 0, setupErrors: [] };
+    let ctx = null;
+    for (let i = 0; i < iterations; i++) {
+      try {
+        if (!ctx) {
+          ctx = await setup(row, codec);
+          for (const v of document.querySelectorAll('video')) v.playbackRate = rate || 1;
+        }
+        log('begin', row, codec, i);
+        const r = await ROWS[row](codec, i, ctx);
+        r.i = i;
+        log('end', row, codec, i, r.outcome);
+        out.iters.push(r);
+        if (r.outcome !== 'ok') { out.fails++; ctx = null; }  // fresh element after a failure
+      } catch (e) {
+        out.setupErrors.push(`${i}: ${e.message}`);
+        out.iters.push({ i, outcome: 'exception', msg: e.message });
+        out.fails++;
+        log('exception', row, codec, i, e.message);
+        ctx = null;
+      }
+    }
+    cleanup();
+    return out;
+  }
+  return { run, ready: true, rows: Object.keys(ROWS), setLongSeconds: s => { longSeconds = s; } };
+})();
+</script>

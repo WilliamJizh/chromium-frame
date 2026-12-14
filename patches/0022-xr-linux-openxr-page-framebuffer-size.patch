@@ -1,0 +1,572 @@
+chromium-frame 0022: WebXR on Linux OpenXR: pages draw at their own framebuffer size
+
+What: the Vulkan binding sizes its intermediate images (and the
+SharedImages the page renders into) by the layer's transfer size, i.e. the
+page's framebufferScaleFactor, instead of the swapchain size; it re-creates
+them when that size changes (OnSwapchainImageReady/ResizeSharedBuffer, only
+if it differs); RenderLayer() scales an image of another size onto the
+swapchain image with vkCmdBlitImage (linear filter if the format allows,
+mirrored by swapped offsets when flipping), and still copies same-size
+images with vkCmdCopyImage. vkCmdBlitImage is not in
+gpu::VulkanFunctionPointers and is resolved with vkGetDeviceProcAddr.
+The blit is recorded only if the source's own tiling has
+BLIT_SRC (LINEAR features for exported images, the DRM modifier's features
+for GBM imports, cached at creation) and the swapchain format has BLIT_DST
+in optimal tiling; linear filter only with the source's FILTER_LINEAR;
+otherwise RenderLayer() returns false (layer not shown, logged once).
+Linux swapchains are created with XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT, which
+the copy and the blit need; the test runtime
+(device/vr/openxr/test/fake_openxr_impl_api.cc) now expects exactly
+COLOR_ATTACHMENT | TRANSFER_DST on Linux. In 159 it accepts
+COLOR_ATTACHMENT only, so the tests that start a session
+(OpenXrApiWrapperTest.SessionSurvivesBeingStopped, SessionEndsWhenExited)
+failed at xrCreateSwapchain. Once they get past it, they also need a stock
+test-isolation fix: the test helper's xrDestroySession now drops that
+session's undelivered events (and xrDestroyInstance all events), which 159
+keeps, so a session no longer receives the IDLE and READY of an earlier
+test's session (OpenXrGraphicsBindingVulkanTest.CanCreateSession and
+GetSwapchainFormatReturnsSRGB create one and never poll); the second READY
+made the wrapper call xrBeginSession again and end the session. Instance
+events (instance loss) survive a session's destruction. Texture-array and stereo (two-slice)
+WebXR Layers are declined, since only slice 0 is transferred.
+Why: Blink sizes the page's depth/stencil and multisample buffers by
+the transfer size, so with framebufferScaleFactor != 1 the swapchain-sized
+SharedImage made the framebuffer incomplete ("Attachments are not all the
+same size") and the eye stayed black; with antialiasing (0020/0023) the
+resolve blit's bounds wouldn't match either. 159 still creates all images
+at layer.GetSwapchainImageSize(), re-creates them at that size in
+ResizeSharedBuffer(), has a no-op OnSwapchainImageReady(), and only copies
+(openxr_graphics_binding_vulkan.cc:259, :413, :440, :455;
+openxr_vulkan_context.cc:790). Chromium XR 157 with this fix ran
+framebufferScaleFactor 0.5 and 1.5 fine.
+Origin: port of yellkell/frameplayer docs/webxr/patches/0009 ("xr: Linux
+OpenXR draws pages at their own framebuffer size") to 159, whose Linux
+binding was restructured (GBM import + LINEAR export paths, per-layer
+VulkanLayerData): rewritten, not applied. Differences: all slots are
+re-created when the size changes (159's copies are synchronous, so none is
+in use) instead of one slot at a time.
+
+diff --git a/device/vr/openxr/linux/openxr_graphics_binding_vulkan.cc b/device/vr/openxr/linux/openxr_graphics_binding_vulkan.cc
+index 3c7c945..c28a885 100644
+--- a/device/vr/openxr/linux/openxr_graphics_binding_vulkan.cc
++++ b/device/vr/openxr/linux/openxr_graphics_binding_vulkan.cc
+@@ -57,10 +57,14 @@ struct VulkanLayerData : public OpenXrCompositionLayer::GraphicsBindingData {
+       }
+     }
+     intermediate_images.clear();
++    image_size = gfx::Size();
+   }
+ 
+   raw_ptr<OpenXrVulkanContext> vulkan;
+   std::vector<OpenXrVulkanContext::IntermediateImage> intermediate_images;
++  // chromium-frame: the size |intermediate_images| (and their SharedImages)
++  // were made at; empty while there are none.
++  gfx::Size image_size;
+ };
+ 
+ VulkanLayerData& GetVulkanLayerData(OpenXrCompositionLayer& layer) {
+@@ -71,6 +75,16 @@ VulkanLayerData& GetVulkanLayerData(OpenXrCompositionLayer& layer) {
+   return *data;
+ }
+ 
++// chromium-frame: the size the page draws at. Blink sizes its depth/stencil
++// and multisample buffers by the layer's transfer size (the page's
++// framebufferScaleFactor, via UpdateLayerBounds), so the SharedImage it
++// renders into must have that size too, or its framebuffer is incomplete.
++gfx::Size GetIntermediateImageSize(OpenXrCompositionLayer& layer) {
++  const gfx::Size transfer_size = layer.GetTransferSize();
++  return transfer_size.IsEmpty() ? layer.GetSwapchainImageSize()
++                                 : transfer_size;
++}
++
+ }  // namespace
+ 
+ // static
+@@ -256,8 +270,9 @@ void OpenXrGraphicsBindingVulkan::CreateSharedImages(
+     return;
+   }
+ 
+-  const gfx::Size size = layer.GetSwapchainImageSize();
+-  DVLOG(1) << __func__ << ": SwapchainImageSize=" << size.ToString()
++  const gfx::Size size = GetIntermediateImageSize(layer);
++  DVLOG(1) << __func__ << ": SwapchainImageSize="
++           << layer.GetSwapchainImageSize().ToString()
+            << " TransferSize=" << layer.GetTransferSize().ToString();
+   if (size.IsEmpty()) {
+     DLOG(ERROR) << __func__ << ": Swapchain image size is empty";
+@@ -321,6 +336,7 @@ void OpenXrGraphicsBindingVulkan::CreateSharedImages(
+     swapchain_images[i].sync_token = sii->GenVerifiedSyncToken();
+   }
+   if (use_gbm) {
++    layer_data.image_size = size;
+     return;
+   }
+ 
+@@ -344,6 +360,7 @@ void OpenXrGraphicsBindingVulkan::CreateSharedImages(
+     }
+     swapchain_images[i].sync_token = sii->GenVerifiedSyncToken();
+   }
++  layer_data.image_size = size;
+ }
+ 
+ bool OpenXrGraphicsBindingVulkan::WaitOnFence(OpenXrCompositionLayer& layer,
+@@ -410,8 +427,16 @@ bool OpenXrGraphicsBindingVulkan::RenderLayer(
+       ShouldFlipSubmittedImage(layer) &&
+       layer.type() != OpenXrCompositionLayer::Type::kProjection &&
+       !GetFlipLayerLayout(layer);
+-  return vulkan_->CopyToSwapchainImage(src, dst, layer.GetSwapchainImageSize(),
+-                                       flip_y);
++  // chromium-frame: the page may draw at another size than the swapchain
++  // (framebufferScaleFactor); scale it to fill the swapchain image, as the
++  // Android binding's full-viewport quad does.
++  const gfx::Size src_size = GetVulkanLayerData(layer).image_size;
++  const gfx::Size dst_size = layer.GetSwapchainImageSize();
++  if (!src_size.IsEmpty() && src_size != dst_size) {
++    return vulkan_->ScaleToSwapchainImage(src, dst, src_size, dst_size,
++                                          swapchain_format_, flip_y);
++  }
++  return vulkan_->CopyToSwapchainImage(src, dst, dst_size, flip_y);
+ }
+ 
+ void OpenXrGraphicsBindingVulkan::CleanupWithoutSubmit() {
+@@ -440,7 +465,26 @@ bool OpenXrGraphicsBindingVulkan::SetOverlayTexture(
+ void OpenXrGraphicsBindingVulkan::OnSwapchainImageReady(
+     OpenXrCompositionLayer& layer,
+     gpu::SharedImageInterface* sii) {
+-  // No-op for direct-write: the active swapchain image is already ready.
++  // chromium-frame: if the page's framebuffer size changed since the images
++  // were made (UpdateLayerBounds only resizes at once when a frame is
++  // pending), re-create them before the page gets this one, as the Android
++  // binding resizes the slot it hands out.
++  ResizeIntermediateImagesIfNeeded(layer, sii);
++}
++
++void OpenXrGraphicsBindingVulkan::ResizeIntermediateImagesIfNeeded(
++    OpenXrCompositionLayer& layer,
++    gpu::SharedImageInterface* sii) {
++  if (!sii || !vulkan_ || !vulkan_->valid() ||
++      !vulkan_->has_external_memory_fd() ||
++      GetVulkanLayerData(layer).image_size == GetIntermediateImageSize(layer)) {
++    return;
++  }
++  // All slots are re-created at once. None is in use: the copy into the
++  // swapchain is complete when RenderLayer() returns (CopyToSwapchainImage
++  // waits for its fence), the page's last frame was waited for
++  // (WaitOnSyncFd), and the page only gets a slot after this.
++  CreateSharedImages(layer, sii);
+ }
+ 
+ bool OpenXrGraphicsBindingVulkan::SupportsLayers() const {
+@@ -456,8 +500,9 @@ void OpenXrGraphicsBindingVulkan::ResizeSharedBuffer(
+     OpenXrCompositionLayer& layer,
+     OpenXrSwapchainInfo& swap_chain_info,
+     gpu::SharedImageInterface* sii) {
+-  // Re-create all shared images for the layer at the new size.
+-  CreateSharedImages(layer, sii);
++  // Re-create all shared images for the layer at the page's framebuffer size
++  // (chromium-frame: only if that changed).
++  ResizeIntermediateImagesIfNeeded(layer, sii);
+ }
+ 
+ bool OpenXrGraphicsBindingVulkan::ShouldFlipSubmittedImage(
+diff --git a/device/vr/openxr/linux/openxr_graphics_binding_vulkan.h b/device/vr/openxr/linux/openxr_graphics_binding_vulkan.h
+index 8b50807..b673429 100644
+--- a/device/vr/openxr/linux/openxr_graphics_binding_vulkan.h
++++ b/device/vr/openxr/linux/openxr_graphics_binding_vulkan.h
+@@ -75,6 +75,11 @@ class DEVICE_VR_EXPORT OpenXrGraphicsBindingVulkan
+   CreateLayerGraphicsBindingData() const override;
+ 
+  private:
++  // chromium-frame: re-creates |layer|'s intermediate images and SharedImages
++  // if the page's framebuffer size (transfer size) differs from theirs.
++  void ResizeIntermediateImagesIfNeeded(OpenXrCompositionLayer& layer,
++                                        gpu::SharedImageInterface* sii);
++
+   // Preferred export path: asks the GPU process for an Ozone/GBM native pixmap
+   // described by `si_info` and imports its DMA-BUF into `out_image`. Returns
+   // null (and releases the allocation) if it cannot be imported.
+diff --git a/device/vr/openxr/linux/openxr_vulkan_context.cc b/device/vr/openxr/linux/openxr_vulkan_context.cc
+index e788b9a..b0f6675 100644
+--- a/device/vr/openxr/linux/openxr_vulkan_context.cc
++++ b/device/vr/openxr/linux/openxr_vulkan_context.cc
+@@ -182,6 +182,8 @@ bool OpenXrVulkanContext::Initialize(XrInstance instance, XrSystemId system) {
+     return false;
+   }
+ 
++  vk_physical_device_ = physical_device;
++
+   // --- Step 5b: Query VkPhysicalDeviceProperties for real limits ------------
+   VkPhysicalDeviceProperties props{};
+   vkGetPhysicalDeviceProperties(physical_device, &props);
+@@ -302,6 +304,10 @@ bool OpenXrVulkanContext::Initialize(XrInstance instance, XrSystemId system) {
+     import_fence_fd_ = reinterpret_cast<PFN_vkImportFenceFdKHR>(
+         vkGetDeviceProcAddr(vk_device_, "vkImportFenceFdKHR"));
+   }
++  // chromium-frame: core since Vulkan 1.0, but gpu::VulkanFunctionPointers
++  // doesn't bind it.
++  cmd_blit_image_ = reinterpret_cast<PFN_vkCmdBlitImage>(
++      vkGetDeviceProcAddr(vk_device_, "vkCmdBlitImage"));
+ 
+   // --- Step 8: Retrieve the VkQueue and create a command pool ---------------
+   // Only needed when has_external_memory_fd_ is true; without it the copy and
+@@ -455,6 +461,11 @@ bool OpenXrVulkanContext::CreateExportableImage(const gfx::Size& size,
+   out_image->offset = static_cast<uint32_t>(layout.offset);
+   out_image->allocation_size = layout.size;
+   out_image->dma_buf_fd = ExportImageMemoryFd(*out_image);
++  // chromium-frame 0022 (review 3 T5): LINEAR tiling's features.
++  VkFormatProperties format_props{};
++  vkGetPhysicalDeviceFormatProperties(binding_.physicalDevice, format,
++                                      &format_props);
++  out_image->format_features = format_props.linearTilingFeatures;
+   return true;
+ }
+ 
+@@ -599,9 +610,41 @@ bool OpenXrVulkanContext::ImportDmaBufImage(
+   // The GPU process has already drawn into the image. A transition from
+   // UNDEFINED may discard that, e.g. RADV resets AMD's DCC metadata.
+   out_image->current_layout = VK_IMAGE_LAYOUT_GENERAL;
++  // chromium-frame 0022 (review 3 T5): the features of this modifier, not of
++  // LINEAR or optimal tiling.
++  out_image->format_features =
++      GetDrmModifierTilingFeatures(format, handle.modifier);
+   return true;
+ }
+ 
++VkFormatFeatureFlags OpenXrVulkanContext::GetDrmModifierTilingFeatures(
++    VkFormat format,
++    uint64_t modifier) {
++  VkDrmFormatModifierPropertiesListEXT modifier_list{};
++  modifier_list.sType =
++      VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT;
++  VkFormatProperties2 format_props{};
++  format_props.sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2;
++  format_props.pNext = &modifier_list;
++  vkGetPhysicalDeviceFormatProperties2(binding_.physicalDevice, format,
++                                       &format_props);
++  std::vector<VkDrmFormatModifierPropertiesEXT> modifiers(
++      modifier_list.drmFormatModifierCount);
++  if (modifiers.empty()) {
++    return 0;
++  }
++  modifier_list.pDrmFormatModifierProperties = modifiers.data();
++  vkGetPhysicalDeviceFormatProperties2(binding_.physicalDevice, format,
++                                       &format_props);
++  modifiers.resize(modifier_list.drmFormatModifierCount);
++  for (const VkDrmFormatModifierPropertiesEXT& props : modifiers) {
++    if (props.drmFormatModifier == modifier) {
++      return props.drmFormatModifierTilingFeatures;
++    }
++  }
++  return 0;
++}
++
+ base::ScopedFD OpenXrVulkanContext::ExportImageMemoryFd(
+     const IntermediateImage& image) {
+   // The FD owns its own reference to the DMA-BUF; image.image/memory stay
+@@ -728,6 +771,52 @@ bool OpenXrVulkanContext::CopyToSwapchainImage(IntermediateImage& src_image,
+                                                VkImage dst,
+                                                const gfx::Size& size,
+                                                bool flip_y) {
++  return TransferToSwapchainImage(src_image, dst, size, size, VK_FILTER_NEAREST,
++                                  flip_y);
++}
++
++bool OpenXrVulkanContext::ScaleToSwapchainImage(IntermediateImage& src_image,
++                                                VkImage dst,
++                                                const gfx::Size& src_size,
++                                                const gfx::Size& dst_size,
++                                                VkFormat format,
++                                                bool flip_y) {
++  if (!cmd_blit_image_) {
++    DLOG(ERROR) << __func__ << ": vkCmdBlitImage unavailable";
++    return false;
++  }
++  // Review 3 T5: blit only where both ends support it. The source's features
++  // are those of its own tiling (LINEAR, or the GBM image's DRM modifier),
++  // cached when it was made; the swapchain image is the runtime's, assumed
++  // optimal tiling (OpenXR does not expose it).
++  VkFormatProperties dst_props{};
++  vkGetPhysicalDeviceFormatProperties(vk_physical_device_, format, &dst_props);
++  const VkFormatFeatureFlags src_features = src_image.format_features;
++  if (!(src_features & VK_FORMAT_FEATURE_BLIT_SRC_BIT) ||
++      !(dst_props.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT)) {
++    LOG_IF(ERROR, !logged_no_blit_)
++        << __func__ << ": no blit support for format " << format
++        << " (source features 0x" << std::hex << src_features
++        << ", swapchain optimal 0x" << dst_props.optimalTilingFeatures
++        << std::dec << "); a page with framebufferScaleFactor != 1 is not shown";
++    logged_no_blit_ = true;
++    return false;
++  }
++  const VkFilter filter =
++      (src_features & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT)
++          ? VK_FILTER_LINEAR
++          : VK_FILTER_NEAREST;
++  return TransferToSwapchainImage(src_image, dst, src_size, dst_size, filter,
++                                  flip_y);
++}
++
++bool OpenXrVulkanContext::TransferToSwapchainImage(
++    IntermediateImage& src_image,
++    VkImage dst,
++    const gfx::Size& src_size,
++    const gfx::Size& dst_size,
++    VkFilter filter,
++    bool flip_y) {
+   VkImage src = src_image.image;
+   vkResetCommandBuffer(vk_command_buffer_, 0);
+ 
+@@ -769,27 +858,44 @@ bool OpenXrVulkanContext::CopyToSwapchainImage(IntermediateImage& src_image,
+                        VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0,
+                        nullptr, 2, pre_copy_barriers);
+ 
+-  // Copy the intermediate image to the swapchain image.
+-  // vkCmdCopyImage cannot mirror, so a flipped copy moves one row per region.
+-  VkImageCopy region{};
+-  region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+-  region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+-  region.extent = {static_cast<uint32_t>(size.width()),
+-                   static_cast<uint32_t>(flip_y ? 1 : size.height()), 1};
+-  std::vector<VkImageCopy> regions;
+-  if (flip_y) {
+-    regions.reserve(size.height());
+-    for (int row = 0; row < size.height(); ++row) {
+-      region.srcOffset.y = row;
+-      region.dstOffset.y = size.height() - 1 - row;
++  if (src_size != dst_size) {
++    // chromium-frame: scale the page's framebuffer onto the swapchain image;
++    // vkCmdBlitImage mirrors when the destination's y offsets are swapped.
++    VkImageBlit blit{};
++    blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
++    blit.srcOffsets[1] = {src_size.width(), src_size.height(), 1};
++    blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
++    blit.dstOffsets[0] = {0, flip_y ? dst_size.height() : 0, 0};
++    blit.dstOffsets[1] = {dst_size.width(), flip_y ? 0 : dst_size.height(), 1};
++    cmd_blit_image_(vk_command_buffer_, src,
++                    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst,
++                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, filter);
++  } else {
++    const gfx::Size& size = dst_size;
++    // Copy the intermediate image to the swapchain image.
++    // vkCmdCopyImage cannot mirror, so a flipped copy moves one row per
++    // region.
++    VkImageCopy region{};
++    region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
++    region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
++    region.extent = {static_cast<uint32_t>(size.width()),
++                     static_cast<uint32_t>(flip_y ? 1 : size.height()), 1};
++    std::vector<VkImageCopy> regions;
++    if (flip_y) {
++      regions.reserve(size.height());
++      for (int row = 0; row < size.height(); ++row) {
++        region.srcOffset.y = row;
++        region.dstOffset.y = size.height() - 1 - row;
++        regions.push_back(region);
++      }
++    } else {
+       regions.push_back(region);
+     }
+-  } else {
+-    regions.push_back(region);
++    vkCmdCopyImage(vk_command_buffer_, src,
++                   VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst,
++                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, regions.size(),
++                   regions.data());
+   }
+-  vkCmdCopyImage(vk_command_buffer_, src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+-                 dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, regions.size(),
+-                 regions.data());
+ 
+   {
+     // Transition dst back: TRANSFER_DST_OPTIMAL -> COLOR_ATTACHMENT_OPTIMAL.
+diff --git a/device/vr/openxr/linux/openxr_vulkan_context.h b/device/vr/openxr/linux/openxr_vulkan_context.h
+index f07e64e..2a45956 100644
+--- a/device/vr/openxr/linux/openxr_vulkan_context.h
++++ b/device/vr/openxr/linux/openxr_vulkan_context.h
+@@ -37,6 +37,10 @@ class DEVICE_VR_EXPORT OpenXrVulkanContext {
+     VkImageLayout current_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+     // The image's DMA-BUF, kept for WaitOnWriteFence().
+     base::ScopedFD dma_buf_fd;
++    // chromium-frame 0022: the format features of the image's own tiling
++    // (LINEAR, or the imported DMA-BUF's DRM modifier), for the blit checks
++    // in ScaleToSwapchainImage().
++    VkFormatFeatureFlags format_features = 0;
+   };
+ 
+   OpenXrVulkanContext();
+@@ -106,7 +110,34 @@ class DEVICE_VR_EXPORT OpenXrVulkanContext {
+                             const gfx::Size& size,
+                             bool flip_y);
+ 
++  // chromium-frame: like CopyToSwapchainImage(), for an intermediate image of
++  // another size than the swapchain image (a page's framebufferScaleFactor):
++  // scales |src_size| onto |dst_size| with vkCmdBlitImage, linear filtering
++  // if the source's tiling supports it. Records nothing and returns false if
++  // the source lacks BLIT_SRC or the swapchain format (optimal tiling) lacks
++  // BLIT_DST: the layer is then not rendered.
++  bool ScaleToSwapchainImage(IntermediateImage& src,
++                             VkImage dst,
++                             const gfx::Size& src_size,
++                             const gfx::Size& dst_size,
++                             VkFormat format,
++                             bool flip_y);
++
+  private:
++  // chromium-frame: records and submits the transfer of |src_image| into
++  // |dst|: a copy if the sizes match, else a blit with |filter|.
++  bool TransferToSwapchainImage(IntermediateImage& src_image,
++                                VkImage dst,
++                                const gfx::Size& src_size,
++                                const gfx::Size& dst_size,
++                                VkFilter filter,
++                                bool flip_y);
++
++  // chromium-frame 0022: the features |format| has with DRM format |modifier|
++  // (VkDrmFormatModifierPropertiesListEXT); 0 if the modifier is not listed.
++  VkFormatFeatureFlags GetDrmModifierTilingFeatures(VkFormat format,
++                                                    uint64_t modifier);
++
+   // Cleans up the command pool and command buffer.
+   void DestroyCommandPool();
+ 
+@@ -133,6 +164,12 @@ class DEVICE_VR_EXPORT OpenXrVulkanContext {
+ 
+   // From VK_KHR_external_fence_fd; null without it.
+   PFN_vkImportFenceFdKHR import_fence_fd_ = nullptr;
++  // chromium-frame: not in gpu::VulkanFunctionPointers; resolved with
++  // vkGetDeviceProcAddr. Used by ScaleToSwapchainImage().
++  PFN_vkCmdBlitImage cmd_blit_image_ = nullptr;
++  VkPhysicalDevice vk_physical_device_ = VK_NULL_HANDLE;
++  // ScaleToSwapchainImage() logged that the blit is unsupported.
++  bool logged_no_blit_ = false;
+ 
+   // Queue, command pool, command buffer, and submit fence for
+   // CopyToSwapchainImage blits.
+diff --git a/device/vr/openxr/openxr_composition_layer.cc b/device/vr/openxr/openxr_composition_layer.cc
+index 0110068..0710f20 100644
+--- a/device/vr/openxr/openxr_composition_layer.cc
++++ b/device/vr/openxr/openxr_composition_layer.cc
+@@ -5,6 +5,7 @@
+ #include "device/vr/openxr/openxr_composition_layer.h"
+ 
+ #include "base/time/time.h"
++#include "build/build_config.h"
+ #include "device/vr/openxr/openxr_graphics_binding.h"
+ #include "device/vr/openxr/openxr_platform.h"
+ #include "device/vr/openxr/openxr_util.h"
+@@ -116,6 +117,11 @@ XrResult OpenXrCompositionLayer::CreateSwapchain(XrSession session,
+   swapchain_create_info.faceCount = type_ == Type::kCube ? 6 : 1;
+   swapchain_create_info.sampleCount = sample_count;
+   swapchain_create_info.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT;
++#if BUILDFLAG(IS_LINUX)
++  // chromium-frame 0022 (review 3 T4): the Vulkan binding writes the image
++  // with vkCmdCopyImage / vkCmdBlitImage (transfer), not by rendering to it.
++  swapchain_create_info.usageFlags |= XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT;
++#endif
+ 
+   XrSwapchain color_swapchain;
+   RETURN_IF_XR_FAILED(
+diff --git a/device/vr/openxr/openxr_graphics_binding.cc b/device/vr/openxr/openxr_graphics_binding.cc
+index 0cb1fe0..baa803b 100644
+--- a/device/vr/openxr/openxr_graphics_binding.cc
++++ b/device/vr/openxr/openxr_graphics_binding.cc
+@@ -580,6 +580,14 @@ bool OpenXrGraphicsBinding::CreateCompositionLayer(
+           *layer_data->mutable_data->layer_data))) {
+     return false;
+   }
++  // chromium-frame 0022 (review 3 T7): the Vulkan binding transfers array
++  // slice 0 only, so a texture-array or stereo (two-slice) layer would show
++  // one eye's picture in both. Declined until arrays are supported.
++  if (layer_data->read_only_data->texture_type ==
++          mojom::XRTextureType::kTextureArray ||
++      layer_data->read_only_data->layout == mojom::XRLayerLayout::kStereo) {
++    return false;
++  }
+ #endif
+ 
+   auto layer_id = layer_data->read_only_data->layer_id;
+diff --git a/device/vr/openxr/test/fake_openxr_impl_api.cc b/device/vr/openxr/test/fake_openxr_impl_api.cc
+index 985d094..c211a74 100644
+--- a/device/vr/openxr/test/fake_openxr_impl_api.cc
++++ b/device/vr/openxr/test/fake_openxr_impl_api.cc
+@@ -351,10 +351,24 @@ XrResult XRAPI_PTR xrCreateSwapchain(XrSession session,
+             "XrSwapchainCreateInfo next is not nullptr");
+   RETURN_IF(create_info->createFlags != 0, XR_ERROR_VALIDATION_FAILURE,
+             "XrSwapchainCreateInfo createFlags is not 0");
++#if BUILDFLAG(IS_LINUX)
++  // chromium-frame 0022: Linux swapchains are also transfer destinations
++  // (OpenXrCompositionLayer::CreateSwapchain), since the Vulkan binding
++  // copies or blits into them.
++  constexpr XrSwapchainUsageFlags kLinuxUsage =
++      XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT |
++      XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT;
++  RETURN_IF(create_info->usageFlags != kLinuxUsage,
++            XR_ERROR_VALIDATION_FAILURE,
++            "XrSwapchainCreateInfo usageFlags is not "
++            "XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | "
++            "XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT");
++#else
+   RETURN_IF(create_info->usageFlags != XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT,
+             XR_ERROR_VALIDATION_FAILURE,
+             "XrSwapchainCreateInfo usageFlags is not "
+             "XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT");
++#endif
+ #if BUILDFLAG(IS_WIN)
+   RETURN_IF(create_info->format != DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+             XR_ERROR_SWAPCHAIN_FORMAT_UNSUPPORTED,
+diff --git a/device/vr/openxr/test/openxr_test_helper.cc b/device/vr/openxr/test/openxr_test_helper.cc
+index 610bd51..2d26983 100644
+--- a/device/vr/openxr/test/openxr_test_helper.cc
++++ b/device/vr/openxr/test/openxr_test_helper.cc
+@@ -92,6 +92,21 @@ int GetOffsetMultiplierForIndex(uint32_t index) {
+   return SkColorSetARGB(pixels[3], pixels[0], pixels[1], pixels[2]);
+ }
+ 
++// chromium-frame 0022: whether `event` belongs to `session` (the events that
++// name a session).
++bool IsEventOfSession(const XrEventDataBuffer& event, XrSession session) {
++  if (event.type == XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED) {
++    return reinterpret_cast<const XrEventDataSessionStateChanged*>(&event)
++               ->session == session;
++  }
++  if (event.type == XR_TYPE_EVENT_DATA_INTERACTION_PROFILE_CHANGED) {
++    return reinterpret_cast<const XrEventDataInteractionProfileChanged*>(
++               &event)
++               ->session == session;
++  }
++  return false;
++}
++
+ }  // namespace
+ 
+ // static
+@@ -586,6 +601,20 @@ XrResult OpenXrTestHelper::DestroySession(XrSession session) {
+   }
+ #endif
+ 
++  // chromium-frame 0022: drop the destroyed session's undelivered events (its
++  // IDLE and READY if nothing polled them), which 159 keeps: the next session
++  // can get the same handle (Reset() restarts the count), and its first
++  // xrPollEvent would deliver them (with them a test that starts a session
++  // after OpenXrGraphicsBindingVulkanTest.CanCreateSession fails). Events of
++  // the instance (instance loss) stay.
++  std::queue<XrEventDataBuffer> kept_events;
++  for (; !event_queue_.empty(); event_queue_.pop()) {
++    if (!IsEventOfSession(event_queue_.front(), session)) {
++      kept_events.push(event_queue_.front());
++    }
++  }
++  event_queue_ = std::move(kept_events);
++
+   // Clear the test helper state so that tests can request multiple sessions.
+   Reset();
+ 
+@@ -617,6 +646,8 @@ XrResult OpenXrTestHelper::DestroyInstance(XrInstance instance) {
+   // crash or simply removing the headset). It is impossible to keep an active
+   // session with a destroyed instance, so this ensures that the test helper is
+   // setup to allow a new session to be requested.
++  // chromium-frame 0022: no event outlives its instance.
++  event_queue_ = {};
+   Reset();
+   return XR_SUCCESS;
+ }

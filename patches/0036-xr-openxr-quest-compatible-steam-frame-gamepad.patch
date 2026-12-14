@@ -1,0 +1,316 @@
+chromium-frame 0036: OpenXR (Linux): Quest-compatible Steam Frame gamepad
+
+What (on top of 0035):
+- input profiles for kValveFrame: "valve-frame", "oculus-touch-v3",
+  "oculus-touch", "generic-trigger-squeeze-thumbstick";
+- gamepad layout follows Touch in slots 4-6, Frame-only controls after:
+  right 4 A, 5 B, 6 (no thumbrest: always released), 7 X, 8 Y, 9 shoulder,
+  10 menu (11 buttons); left 4 X, 5 Y (see below), 6 (thumbrest
+  placeholder), 7-10 D-pad up/down/left/right, 11 shoulder, 12 view (13);
+- the Frame's X/Y are on the right controller, Touch's on the left: after
+  OpenXRInputHelper::GetInputState() has built every hand's state, the right
+  gamepad's slots 7/8 are copied into the left gamepad's 4/5
+  (kValveFrameMirroredSlots), only when both gamepads were built from live
+  Frame input this frame (left's `type` kept). kValveFrame requires a
+  successful Frame setup (0035), so the copy does too;
+- OpenXrController::interaction_profile() accessor (the live profile).
+Why: pages written for Quest controllers (most WebXR video players) don't know
+"valve-frame", so they show no controller model, and they read Y on the left
+controller's slot 5 and B on the right's slot 5. In a VR video player on
+build 8 (Flatpak) Y and B did nothing; on the Chromium XR 157 build (which
+carries this layout) they reposition the view.
+Scope: device/vr/openxr only, kValveFrame only; nothing changes for other
+profiles.
+Tests: OpenXrInteractionProfilesTest.ValveFrameProfile checks the whole
+profile list in order, ValveFrameGamepadSlots the slot table (13/11 buttons),
+that kValveFrameMirroredSlots is exactly {{4, 7}, {5, 8}} (left 4 from right
+7, left 5 from right 8, in that order), and that left 4/5 are placeholders
+and right 7/8 are X/Y. The copy
+itself runs on live input only: device check (tools/test-xr/run.py
+--variants input).
+Origin: port to 159 of FramePlayer's
+docs/webxr/patches/0006-vr-Quest-compatible-Steam-Frame-gamepad.patch
+(https://github.com/yellkell/frameplayer, commit
+973ad060fb8d03a6c85a64b4221b72ba4a18b128; MIT or Apache-2.0, used under
+MIT, notice in patches/LICENSES/). The same patch is in IWFDK 0a2bf537 as
+platform/chromium/patches/0006.
+
+diff --git a/device/vr/openxr/openxr_controller.cc b/device/vr/openxr/openxr_controller.cc
+index fdba526..95d3a21 100644
+--- a/device/vr/openxr/openxr_controller.cc
++++ b/device/vr/openxr/openxr_controller.cc
+@@ -574,9 +574,14 @@ std::optional<Gamepad> OpenXrController::GetWebXRGamepad() const {
+ 
+   if (interaction_profile_ ==
+       mojom::OpenXrInteractionProfileType::kValveFrame) {
+-    for (OpenXrButtonType slot : GetValveFrameGamepadSlots(type_)) {
++    for (const std::optional<OpenXrButtonType>& slot :
++         GetValveFrameGamepadSlots(type_)) {
++      std::optional<GamepadButton> button;
++      if (slot) {
++        button = GetButton(*slot);
++      }
+       builder.AddOptionalButtonData(
+-          GetButton(slot).value_or(GamepadButton(false, false, 0.0)));
++          button.value_or(GamepadButton(false, false, 0.0)));
+     }
+     return builder.GetGamepad();
+   }
+diff --git a/device/vr/openxr/openxr_controller.h b/device/vr/openxr/openxr_controller.h
+index e6a1e0a..c6abd2f 100644
+--- a/device/vr/openxr/openxr_controller.h
++++ b/device/vr/openxr/openxr_controller.h
+@@ -67,6 +67,10 @@ class OpenXrController {
+       std::map<XrPath, std::vector<XrActionSuggestedBinding>>* bindings);
+   // Undoes InitializeValveFrame(), also a partial one.
+   void ClearValveFrame();
++  // The interaction profile of this hand.
++  mojom::OpenXrInteractionProfileType interaction_profile() const {
++    return interaction_profile_;
++  }
+ 
+   XrSpace GetInputSpace(mojom::XRInputSourceSpaceType space_type) const;
+ 
+diff --git a/device/vr/openxr/openxr_input_helper.cc b/device/vr/openxr/openxr_input_helper.cc
+index 92fef18..1d75d6e 100644
+--- a/device/vr/openxr/openxr_input_helper.cc
++++ b/device/vr/openxr/openxr_input_helper.cc
+@@ -170,6 +170,10 @@ std::vector<mojom::XRInputSourceStatePtr> OpenXRInputHelper::GetInputState(
+     return input_states;
+   }
+ 
++  // Steam Frame gamepads built this frame, by hand, as indices into
++  // input_states (see the X/Y copy below).
++  std::optional<size_t> frame_left, frame_right;
++
+   for (uint32_t i = 0; i < controller_states_.size(); i++) {
+     device::OpenXrController* controller = &controller_states_[i].controller;
+     TRACE_EVENT1("xr", "ParseController", "Handedness",
+@@ -223,6 +227,12 @@ std::vector<mojom::XRInputSourceStatePtr> OpenXRInputHelper::GetInputState(
+     }
+ 
+     state->gamepad = controller->GetWebXRGamepad();
++    if (state->gamepad && controller->interaction_profile() ==
++                              mojom::OpenXrInteractionProfileType::kValveFrame) {
++      (controller->GetHandness() == mojom::XRHandedness::LEFT ? frame_left
++                                                               : frame_right) =
++          input_states.size();
++    }
+ 
+     // This will return null if hand tracking isn't possible/enabled.
+     state->hand_tracking_data = controller->GetHandTrackingData();
+@@ -230,6 +240,24 @@ std::vector<mojom::XRInputSourceStatePtr> OpenXRInputHelper::GetInputState(
+     input_states.push_back(std::move(state));
+   }
+ 
++  // Quest compatibility for the Steam Frame: its X/Y are on the right
++  // controller, where Touch has them on the left. Copy the right gamepad's X/Y
++  // (slots 7/8) into the left gamepad's Touch X/Y slots (4/5), only between
++  // two gamepads built from live Frame input this frame (both snapshots are
++  // complete here, so the hands cannot disagree).
++  if (frame_left && frame_right) {
++    Gamepad& left = *input_states[*frame_left]->gamepad;
++    const Gamepad& right = *input_states[*frame_right]->gamepad;
++    for (const auto& [to, from] : kValveFrameMirroredSlots) {
++      if (to < left.buttons_length && from < right.buttons_length) {
++        left.buttons[to].used = true;
++        left.buttons[to].pressed = right.buttons[from].pressed;
++        left.buttons[to].touched = right.buttons[from].touched;
++        left.buttons[to].value = right.buttons[from].value;
++      }
++    }
++  }
++
+   return input_states;
+ }
+ 
+diff --git a/device/vr/openxr/openxr_interaction_profiles.cc b/device/vr/openxr/openxr_interaction_profiles.cc
+index a9ef960..f17df67 100644
+--- a/device/vr/openxr/openxr_interaction_profiles.cc
++++ b/device/vr/openxr/openxr_interaction_profiles.cc
+@@ -108,7 +108,9 @@ GetOpenXrInputProfilesMap() {
+ 
+           // Valve Steam Frame
+           {OpenXrInteractionProfileType::kValveFrame,
+-           {{"", {"valve-frame", "generic-trigger-squeeze-thumbstick"}}}},
++           {{"",
++             {"valve-frame", "oculus-touch-v3", "oculus-touch",
++              "generic-trigger-squeeze-thumbstick"}}}},
+ 
+           // Vive
+           {OpenXrInteractionProfileType::kHTCVive,
+@@ -655,17 +657,32 @@ constexpr OpenXrButtonType kValveFrameRightOnlyTypes[] = {
+     OpenXrButtonType::kAppMenu,
+ };
+ 
+-// Slots 4-7 are the four face buttons (A/B/X/Y on the right, the D-pad on the
+-// left).
+-constexpr OpenXrButtonType kValveFrameLeftSlots[] = {
+-    OpenXrButtonType::kDpadUp,   OpenXrButtonType::kDpadDown,
+-    OpenXrButtonType::kDpadLeft, OpenXrButtonType::kDpadRight,
+-    OpenXrButtonType::kShoulder, OpenXrButtonType::kView,
++// Slots 4-6 follow the Meta Touch layout ("oculus-touch-v3", the profile
++// reported after "valve-frame"): A/X, B/Y, thumbrest. That way pages written
++// for Quest controllers work unchanged. The Frame has no X/Y on the left
++// controller, so OpenXRInputHelper copies the right controller's X/Y into the
++// left's slots 4-5 (left here as placeholders). The Frame-only controls follow
++// from slot 7, at fixed indices. std::nullopt is an always-released
++// placeholder.
++constexpr std::optional<OpenXrButtonType> kValveFrameLeftSlots[] = {
++    std::nullopt,                  // 4: X (the right controller's X)
++    std::nullopt,                  // 5: Y (the right controller's Y)
++    std::nullopt,                  // 6: thumbrest (none on the Frame)
++    OpenXrButtonType::kDpadUp,     // 7
++    OpenXrButtonType::kDpadDown,   // 8
++    OpenXrButtonType::kDpadLeft,   // 9
++    OpenXrButtonType::kDpadRight,  // 10
++    OpenXrButtonType::kShoulder,   // 11
++    OpenXrButtonType::kView,       // 12
+ };
+-constexpr OpenXrButtonType kValveFrameRightSlots[] = {
+-    OpenXrButtonType::kButton1,  OpenXrButtonType::kButton2,
+-    OpenXrButtonType::kButton3,  OpenXrButtonType::kButton4,
+-    OpenXrButtonType::kShoulder, OpenXrButtonType::kAppMenu,
++constexpr std::optional<OpenXrButtonType> kValveFrameRightSlots[] = {
++    OpenXrButtonType::kButton1,   // 4: A
++    OpenXrButtonType::kButton2,   // 5: B
++    std::nullopt,                 // 6: thumbrest (none on the Frame)
++    OpenXrButtonType::kButton3,   // 7: X
++    OpenXrButtonType::kButton4,   // 8: Y
++    OpenXrButtonType::kShoulder,  // 9
++    OpenXrButtonType::kAppMenu,   // 10: menu
+ };
+ 
+ }  // namespace
+@@ -681,11 +698,13 @@ base::span<const OpenXrButtonType> GetValveFrameOnlyButtonTypes(
+              : base::span<const OpenXrButtonType>(kValveFrameRightOnlyTypes);
+ }
+ 
+-base::span<const OpenXrButtonType> GetValveFrameGamepadSlots(
++base::span<const std::optional<OpenXrButtonType>> GetValveFrameGamepadSlots(
+     OpenXrHandednessType hand) {
+   return hand == OpenXrHandednessType::kLeft
+-             ? base::span<const OpenXrButtonType>(kValveFrameLeftSlots)
+-             : base::span<const OpenXrButtonType>(kValveFrameRightSlots);
++             ? base::span<const std::optional<OpenXrButtonType>>(
++                   kValveFrameLeftSlots)
++             : base::span<const std::optional<OpenXrButtonType>>(
++                   kValveFrameRightSlots);
+ }
+ 
+ }  // namespace device
+diff --git a/device/vr/openxr/openxr_interaction_profiles.h b/device/vr/openxr/openxr_interaction_profiles.h
+index 739e6a5..2e890a0 100644
+--- a/device/vr/openxr/openxr_interaction_profiles.h
++++ b/device/vr/openxr/openxr_interaction_profiles.h
+@@ -5,6 +5,8 @@
+ #ifndef DEVICE_VR_OPENXR_OPENXR_INTERACTION_PROFILES_H_
+ #define DEVICE_VR_OPENXR_OPENXR_INTERACTION_PROFILES_H_
+ 
++#include <optional>
++
+ #include "base/containers/flat_map.h"
+ #include "base/containers/span.h"
+ #include "base/stl_util.h"
+@@ -151,8 +153,13 @@ DEVICE_VR_EXPORT base::span<const OpenXrButtonType>
+ GetValveFrameOnlyButtonTypes(OpenXrHandednessType hand);
+ // The Frame's gamepad slots from 4 on, after the xr-standard trigger, squeeze,
+ // touchpad (placeholder) and thumbstick; fixed, so that indices never shift.
+-DEVICE_VR_EXPORT base::span<const OpenXrButtonType> GetValveFrameGamepadSlots(
+-    OpenXrHandednessType hand);
++// std::nullopt: an always-released placeholder (the left's 4/5 are filled
++// with the right controller's X/Y by OpenXRInputHelper).
++DEVICE_VR_EXPORT base::span<const std::optional<OpenXrButtonType>>
++GetValveFrameGamepadSlots(OpenXrHandednessType hand);
++// The left Frame gamepad's slots 4/5 take the right one's 7/8 (X/Y), where a
++// Touch controller has X/Y.
++inline constexpr size_t kValveFrameMirroredSlots[][2] = {{4, 7}, {5, 8}};
+ }  // namespace device
+ 
+ #endif  // DEVICE_VR_OPENXR_OPENXR_INTERACTION_PROFILES_H_
+diff --git a/device/vr/openxr/openxr_interaction_profiles_unittest.cc b/device/vr/openxr/openxr_interaction_profiles_unittest.cc
+index e270dbf..71691ec 100644
+--- a/device/vr/openxr/openxr_interaction_profiles_unittest.cc
++++ b/device/vr/openxr/openxr_interaction_profiles_unittest.cc
+@@ -5,6 +5,8 @@
+ #include "device/vr/openxr/openxr_interaction_profiles.h"
+ 
+ #include <algorithm>
++#include <iterator>
++#include <optional>
+ #include <set>
+ #include <string>
+ #include <vector>
+@@ -52,7 +54,12 @@ TEST(OpenXrInteractionProfilesTest, ValveFrameProfile) {
+   const auto& input_profiles =
+       GetOpenXrInputProfilesMap().at(OpenXrInteractionProfileType::kValveFrame);
+   ASSERT_EQ(input_profiles.size(), 1u);
+-  EXPECT_EQ(input_profiles[0].input_profiles.front(), "valve-frame");
++  // "valve-frame" first; pages that only know Meta Touch controllers fall back
++  // to "oculus-touch-v3": the gamepad's first slots follow Touch.
++  EXPECT_EQ(input_profiles[0].input_profiles,
++            (std::vector<std::string>{"valve-frame", "oculus-touch-v3",
++                                      "oculus-touch",
++                                      "generic-trigger-squeeze-thumbstick"}));
+ 
+   // The menu button must not be bound to kMenu, which exits the session.
+   for (const auto* maps : {&frame->common_button_maps, &frame->left_button_maps,
+@@ -101,20 +108,32 @@ TEST(OpenXrInteractionProfilesTest, ValveFramePaths) {
+   }
+ }
+ 
+-// The Frame gamepad: slots 4 onwards per hand, after the xr-standard slots 0-3.
++// The Frame gamepad: slots 4 onwards per hand, after the xr-standard slots 0-3
++// (13 buttons on the left, 11 on the right).
+ TEST(OpenXrInteractionProfilesTest, ValveFrameGamepadSlots) {
+   using enum OpenXrButtonType;
+-  const std::vector<OpenXrButtonType> left(
+-      GetValveFrameGamepadSlots(OpenXrHandednessType::kLeft).begin(),
+-      GetValveFrameGamepadSlots(OpenXrHandednessType::kLeft).end());
+-  const std::vector<OpenXrButtonType> right(
+-      GetValveFrameGamepadSlots(OpenXrHandednessType::kRight).begin(),
+-      GetValveFrameGamepadSlots(OpenXrHandednessType::kRight).end());
+-  EXPECT_EQ(left, (std::vector<OpenXrButtonType>{kDpadUp, kDpadDown, kDpadLeft,
+-                                                 kDpadRight, kShoulder, kView}));
+-  EXPECT_EQ(right, (std::vector<OpenXrButtonType>{kButton1, kButton2, kButton3,
+-                                                  kButton4, kShoulder,
+-                                                  kAppMenu}));
++  using Slots = std::vector<std::optional<OpenXrButtonType>>;
++  const auto l = GetValveFrameGamepadSlots(OpenXrHandednessType::kLeft);
++  const auto r = GetValveFrameGamepadSlots(OpenXrHandednessType::kRight);
++  const Slots left(l.begin(), l.end());
++  const Slots right(r.begin(), r.end());
++  EXPECT_EQ(left, (Slots{std::nullopt, std::nullopt, std::nullopt, kDpadUp,
++                         kDpadDown, kDpadLeft, kDpadRight, kShoulder, kView}));
++  EXPECT_EQ(right, (Slots{kButton1, kButton2, std::nullopt, kButton3, kButton4,
++                          kShoulder, kAppMenu}));
++  EXPECT_EQ(4 + left.size(), 13u);
++  EXPECT_EQ(4 + right.size(), 11u);
++  // Exactly two ordered pairs: left 4 from right 7 (X), left 5 from right 8
++  // (Y); right 7/8 are X/Y and left 4/5 placeholders.
++  ASSERT_EQ(std::size(kValveFrameMirroredSlots), 2u);
++  EXPECT_EQ(kValveFrameMirroredSlots[0][0], 4u);
++  EXPECT_EQ(kValveFrameMirroredSlots[0][1], 7u);
++  EXPECT_EQ(kValveFrameMirroredSlots[1][0], 5u);
++  EXPECT_EQ(kValveFrameMirroredSlots[1][1], 8u);
++  EXPECT_EQ(left[4 - 4], std::nullopt);
++  EXPECT_EQ(left[5 - 4], std::nullopt);
++  EXPECT_EQ(right[7 - 4], kButton3);
++  EXPECT_EQ(right[8 - 4], kButton4);
+ }
+ 
+ // Every button the Frame profile binds or the Frame gamepad reads for a hand
+@@ -141,8 +160,11 @@ TEST(OpenXrInteractionProfilesTest, ValveFrameOnlyTypesCoverEachHand) {
+         used.push_back(button_map.type);
+       }
+     }
+-    for (OpenXrButtonType type : GetValveFrameGamepadSlots(hand)) {
+-      used.push_back(type);
++    for (const std::optional<OpenXrButtonType>& type :
++         GetValveFrameGamepadSlots(hand)) {
++      if (type) {
++        used.push_back(*type);
++      }
+     }
+     for (OpenXrButtonType type : used) {
+       EXPECT_TRUE(covered(type)) << static_cast<int>(type);

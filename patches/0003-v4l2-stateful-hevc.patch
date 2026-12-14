@@ -1,0 +1,41 @@
+chromium-frame 0003: V4L2 stateful decoder: decode HEVC
+
+What: V4L2StatefulVideoDecoder::Decode() queues HEVC buffers like VP8/VP9
+instead of answering kUnsupportedCodec (NOTIMPLEMENTED()).
+Why: iris (Steam Frame) is a stateful decoder that advertises HEVC Main
+and Main 10 up to 8192x8192; GetSupportedV4L2DecoderConfigs() already lists
+those profiles, so without this HEVC is offered, accepted at Initialize()
+and then fails at the first Decode(): sound, no picture. Linux Chromium has
+no software HEVC decoder, so this is the only HEVC path.
+Why it is enough: VideoDecoderPipeline sets needs_bitstream_conversion_ for
+kHEVC, so buffers arrive as Annex B access units with parameter sets ahead
+of key frames, which is what a stateful driver takes.
+Origin: yellkell/frameplayer docs/webxr/patches/0014 (second hunk); same
+change in saphid/chromium-webxr-steam-frame PR #6 patches/0002.
+Ported to 159.0.8154.58: upstream 159 still has the NOTIMPLEMENTED() branch,
+so the hunk is needed unchanged. Not taken from saphid: 16 input buffers for
+HEVC, the P010 candidate skip and the Main 10 / VP9 profile 2 filter
+(without them the Chromium XR 157 control build selects the V4L2 decoder
+for a 10-bit HEVC clip; its output there was wrong NV12, see 0014).
+
+diff --git a/media/gpu/v4l2/v4l2_stateful_video_decoder.cc b/media/gpu/v4l2/v4l2_stateful_video_decoder.cc
+index 1f52266..9e4a51f 100644
+--- a/media/gpu/v4l2/v4l2_stateful_video_decoder.cc
++++ b/media/gpu/v4l2/v4l2_stateful_video_decoder.cc
+@@ -522,12 +522,11 @@ void V4L2StatefulVideoDecoder::Decode(scoped_refptr<DecoderBuffer> buffer,
+       decoder_buffer_and_callbacks_.push(std::move(a));
+     }
+ 
+-  } else if (VideoCodecProfileToVideoCodec(config_.profile()) ==
+-             VideoCodec::kHEVC) {
+-    NOTIMPLEMENTED();
+-    std::move(decode_cb).Run(DecoderStatus::Codes::kUnsupportedCodec);
+-    return;
+   } else {
++    // VP8, VP9 and HEVC. The pipeline hands HEVC over as one whole access
++    // unit per DecoderBuffer, in Annex B with parameter sets ahead of key
++    // frames, which is what stateful drivers (Qualcomm iris on the Steam
++    // Frame) take, so unlike H.264 it needs no reassembly.
+     decoder_buffer_and_callbacks_.emplace(std::move(buffer),
+                                           std::move(decode_cb));
+   }

@@ -1,0 +1,72 @@
+chromium-frame 0029: WebXR on Linux OpenXR: fixed application name "Chromium Frame"
+
+What: on Linux the OpenXR XrApplicationInfo.applicationName is the build-time
+constant kOpenXrApplicationName = "Chromium Frame" (anonymous namespace of
+openxr_platform_helper.cc, the one place it is defined) instead of upstream's
+"<product> <major>" ("Chromium 159"). applicationVersion and engineVersion
+stay upstream's build number, engineName stays "Chromium". Windows and
+Android are unchanged.
+Why: SteamVR keys its per-application settings on the name:
+system.generated.openxr.<lower-cased applicationName>.<executable basename>.
+With "<product> <major>" every major update was a new key and started again
+from the Frame driver's defaults (72 Hz, 1728 render height), losing the
+user's own refresh rate, resolution, motion smoothing and input bindings.
+Checked with an OpenXR probe through SteamVR's own loader on the Frame
+(SteamVR with vrclient 2.19.5): applicationVersion 8154 and 9999 gave the
+same key "system.generated.openxr.chromium frame.chrome"; the executable
+name is the suffix; applicationVersion and the engine fields are not part
+of the key.
+Chromium's sandboxed XR process gives SteamVR no executable path (vrserver
+logs an empty one), so the product's key is
+"system.generated.openxr.chromium frame." (with --no-sandbox it would be
+"... chromium frame.chrome").
+Also changes: SteamVR's dashboard / app label shows "Chromium Frame"; the
+input-binding files SteamVR writes at the first session become
+~/.config/openvr/config/system.generated.openxr.chromium frame._*.json;
+WebXR input profiles do not change (they come from the OpenXR interaction
+profile, not the application name). Settings under the old
+"chromium <major>." keys are not carried over; stock Chromium (e.g. the
+Flatpak's "chromium 158.") keeps its own section. Under Steam with a
+SteamAppId the key is steam.app.<id> as before; the launcher sets none.
+Origin: new for chromium-frame.
+diff --git a/device/vr/openxr/openxr_platform_helper.cc b/device/vr/openxr/openxr_platform_helper.cc
+index 95b8c6f..272c0e6 100644
+--- a/device/vr/openxr/openxr_platform_helper.cc
++++ b/device/vr/openxr/openxr_platform_helper.cc
+@@ -28,6 +28,22 @@
+ namespace device {
+ 
+ namespace {
++
++#if BUILDFLAG(IS_LINUX)
++// chromium-frame: the OpenXR application name, fixed. SteamVR keys its
++// per-application settings (refresh rate, render resolution, motion
++// smoothing, input bindings) on it: the key is
++// "system.generated.openxr.<name lower-cased>.<executable name>", the last part
++// empty when SteamVR cannot see the executable (sandboxed XR process), so
++// "system.generated.openxr.chromium frame.". Upstream's "<product> <major>"
++// gave every major version a new key and lost the user's settings on update.
++// The version stays in applicationVersion/engineVersion (the build number,
++// as upstream), which SteamVR does not use for the key. Distinct from stock
++// Chromium ("Chromium <major>") so the two keep separate settings. Changing
++// this string moves every user to a new SteamVR key.
++constexpr char kOpenXrApplicationName[] = "Chromium Frame";
++#endif
++
+ OpenXrPlatformHelper::InitializeOpenXrMockTrampolineFn
+     g_initialize_openxr_mock_trampoline_fn = nullptr;
+ OpenXrPlatformHelper::BindTestHookFn g_bind_test_hook_fn = nullptr;
+@@ -126,9 +142,13 @@ XrResult OpenXrPlatformHelper::CreateInstance(XrInstance* instance,
+       << "Each Process is only allowed one XrInstance at a time";
+   XrInstanceCreateInfo instance_create_info = {XR_TYPE_INSTANCE_CREATE_INFO};
+ 
++#if BUILDFLAG(IS_LINUX)
++  std::string application_name = kOpenXrApplicationName;  // chromium-frame
++#else
+   std::string application_name =
+       base::StrCat({version_info::GetProductName(), " ",
+                     version_info::GetMajorVersionNumber()});
++#endif
+   base::span<char> dest_application_name(
+       instance_create_info.applicationInfo.applicationName);
+ 
